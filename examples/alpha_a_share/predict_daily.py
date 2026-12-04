@@ -49,7 +49,26 @@ from horizons import (
     model_name,
     LEGACY_MODEL_NAME,
 )
-
+from livermore_rules import (
+    ADD_SPACING_PCT,
+    BEAR_PULLBACK_PCT,
+    BREAKOUT_WINDOW,
+    EARLY_ZONE_ARM_PCT,
+    EARLY_ZONE_GIVEBACK_PCT,
+    ENTRY_INVALIDATE_PCT,
+    LIVERMORE_TOP_N,
+    MAX_PYRAMID_STAGE,
+    MIN_LOT,
+    PYRAMID_FRACTIONS,
+    REGIME_ENTRY_ENABLED,
+    STOP_LOSS_PCT,
+    TRAIL_ACTIVATE_PCT,
+    TRAIL_PULLBACK_PCT,
+    TRAIL_RESET_HIGH_ON_HALF,
+    early_zone_enabled,
+    rules_summary,
+)
+from market_regime import is_hs300_bull
 
 ALPHA_LAB_PATH = os.path.join(PROJECT_DIR, "alpha_data")
 LOOKBACK_DAYS = 90
@@ -60,18 +79,6 @@ PREDICTION_WINDOW_DAYS = 30
 DISPLAY_TOP_N = 5
 DISPLAY_BOTTOM_N = 5
 
-# 与 backtest_1y_livermore.py（Top5 / 最多5只）对齐；回测资金 20 万、单次买入 ≥1 万
-LIVERMORE_TOP_N = 5
-BREAKOUT_WINDOW = 20
-ADD_SPACING_PCT = 0.10
-PYRAMID_FRACTIONS = (0.60, 0.40)
-STOP_LOSS_PCT = 0.07
-TRAIL_ACTIVATE_PCT = 0.15
-TRAIL_PULLBACK_PCT = 0.08
-# 早期盈利区：峰值浮盈 ∈ [+3%, +15%) 时，吐回峰值利润 70% → 清仓（一年回测最优夏普对照）
-EARLY_ZONE_ARM_PCT = 0.03
-EARLY_ZONE_GIVEBACK_PCT = 0.70
-MIN_LOT = 100
 # 盘中追高上限：触发价之上最多追 1%（开仓 / 加仓共用）
 INTRADAY_MAX_CHASE_PCT = 0.01
 
@@ -107,6 +114,15 @@ def breakout_trigger_price(closes: list[float], n: int = BREAKOUT_WINDOW) -> flo
     if len(closes) < n:
         return max(closes[:-1])
     return max(closes[-n:-1])
+
+
+def prior_breakout_floor(closes: list[float], n: int = BREAKOUT_WINDOW) -> float | None:
+    """突破前近 n 日收盘最高（不含当日），作熊市等待「底板」。"""
+    if len(closes) < 2:
+        return None
+    prior = closes[:-1]
+    window = prior[-n:] if len(prior) >= n else prior
+    return max(window) if window else None
 
 
 def load_recent_closes(
@@ -176,10 +192,10 @@ def round_lot(shares: float | int, lot: int = MIN_LOT) -> int:
 
 
 def suggest_target_shares(stock_budget: float, stage: int, price: float) -> int:
+    """建仓建议=单票满预算（与回测空槽满仓一致）；加仓手数由 intraday_add 另算。"""
     if stage <= 0 or price <= 0 or stock_budget <= 0:
         return 0
-    frac = sum(PYRAMID_FRACTIONS[:stage])
-    return round_lot(stock_budget * frac / price)
+    return round_lot(stock_budget / price)
 
 
 def evaluate_held_action(
@@ -211,8 +227,12 @@ def evaluate_held_action(
         )
 
     peak_pnl = (peak - cost) / cost
-    # 早期盈利区 (+3%~+15%)：吐回峰值利润 70% → 清仓（未达移动止盈激活线）
-    if EARLY_ZONE_ARM_PCT <= peak_pnl < TRAIL_ACTIVATE_PCT and peak > cost:
+    # 早期盈利区：仅当 EARLY_ZONE_GIVEBACK_PCT>0 启用（=0 表示关闭，不能当「吐回0%即卖」）
+    if (
+        early_zone_enabled()
+        and EARLY_ZONE_ARM_PCT <= peak_pnl < TRAIL_ACTIVATE_PCT
+        and peak > cost
+    ):
         given = (peak - price) / (peak - cost)
         if given >= EARLY_ZONE_GIVEBACK_PCT:
             return (
@@ -223,7 +243,8 @@ def evaluate_held_action(
                 {"shares": 0, "halved": False, "high": peak},
             )
 
-    trail_armed = peak_pnl >= TRAIL_ACTIVATE_PCT
+    # halved 后仍按移动止盈管仓（高点可能已重算，峰值浮盈或已 < 激活线）
+    trail_armed = peak_pnl >= TRAIL_ACTIVATE_PCT or halved
     if trail_armed and peak > 0:
         pullback = (peak - price) / peak
         if pullback >= TRAIL_PULLBACK_PCT:
@@ -235,11 +256,17 @@ def evaluate_held_action(
                         f"移动止盈回撤 {pullback * 100:.1f}% 且不足一手，直接清",
                         {"shares": 0, "halved": True},
                     )
+                new_high = price if TRAIL_RESET_HIGH_ON_HALF else peak
+                note = (
+                    f"已激活移动止盈，从高点回撤 {pullback * 100:.1f}% "
+                    f"≥ {TRAIL_PULLBACK_PCT * 100:.0f}%"
+                )
+                if TRAIL_RESET_HIGH_ON_HALF:
+                    note += "；减半后高点重算"
                 return (
                     "减半",
-                    f"已激活移动止盈，从高点回撤 {pullback * 100:.1f}% "
-                    f"≥ {TRAIL_PULLBACK_PCT * 100:.0f}%",
-                    {"shares": half, "halved": True, "high": peak},
+                    note,
+                    {"shares": half, "halved": True, "high": new_high},
                 )
             return (
                 "清仓",
@@ -249,7 +276,7 @@ def evaluate_held_action(
 
     if (
         not halved
-        and stage < len(PYRAMID_FRACTIONS)
+        and stage < MAX_PYRAMID_STAGE
         and last_buy > 0
         and price >= last_buy * (1.0 + ADD_SPACING_PCT)
     ):
@@ -297,7 +324,7 @@ def compute_price_levels(
     stop_px = cost * (1.0 - STOP_LOSS_PCT)
     levels.append(("止损", stop_px, f"收盘≤{stop_px:.2f} 清仓"))
 
-    if not halved and stage < len(PYRAMID_FRACTIONS) and last_buy > 0:
+    if not halved and stage < MAX_PYRAMID_STAGE and last_buy > 0:
         add_px = last_buy * (1.0 + ADD_SPACING_PCT)
         top5 = (
             f"仍在Top{LIVERMORE_TOP_N}"
@@ -309,17 +336,21 @@ def compute_price_levels(
     early_arm = cost * (1.0 + EARLY_ZONE_ARM_PCT)
     trail_arm = cost * (1.0 + TRAIL_ACTIVATE_PCT)
     if peak > 0:
-        if peak_pnl >= TRAIL_ACTIVATE_PCT:
+        if peak_pnl >= TRAIL_ACTIVATE_PCT or halved:
             reduce_px = peak * (1.0 - TRAIL_PULLBACK_PCT)
             action = "清仓" if halved else "减半"
+            half_note = ""
+            if not halved and TRAIL_RESET_HIGH_ON_HALF:
+                half_note = "（减半后高点重算）"
             levels.append(
                 (
                     action,
                     reduce_px,
-                    f"移动止盈：高点{peak:.2f} 回撤{TRAIL_PULLBACK_PCT:.0%}→收盘≤{reduce_px:.2f}",
+                    f"移动止盈：高点{peak:.2f} 回撤{TRAIL_PULLBACK_PCT:.0%}"
+                    f"→收盘≤{reduce_px:.2f}{half_note}",
                 )
             )
-        elif peak_pnl >= EARLY_ZONE_ARM_PCT and peak > cost:
+        elif early_zone_enabled() and peak_pnl >= EARLY_ZONE_ARM_PCT and peak > cost:
             reduce_px = peak - (peak - cost) * EARLY_ZONE_GIVEBACK_PCT
             levels.append(
                 (
@@ -330,7 +361,8 @@ def compute_price_levels(
                 )
             )
         else:
-            levels.append(("参考", early_arm, f"峰值≥{early_arm:.2f} 进入早期区监控"))
+            if early_zone_enabled():
+                levels.append(("参考", early_arm, f"峰值≥{early_arm:.2f} 进入早期区监控"))
             levels.append(("参考", trail_arm, f"峰值≥{trail_arm:.2f} 激活移动止盈"))
 
     return levels
@@ -528,12 +560,26 @@ def _print_livermore_for_account(
         if int((p or {}).get("shares", 0) or 0) > 0
     }
 
+    is_bull, regime_note = (False, "未启用大盘切换")
+    if REGIME_ENTRY_ENABLED:
+        is_bull, regime_note = is_hs300_bull(latest_date)
+
+    pending: dict = dict(book.get("entry_pending") or {})
+    pending_dirty = False
+    # 持仓中的票清掉 pending
+    for vt in list(pending.keys()):
+        if vt in held:
+            pending.pop(vt, None)
+            pending_dirty = True
+
     entry_rows: list[dict] = []
+    wait_rows: list[dict] = []
+    cancel_rows: list[dict] = []
     limit_up_rows: list[dict] = []
     watch_rows: list[dict] = []
+
     for row in top_candidates.iter_rows(named=True):
         vt = row["vt_symbol"]
-        # 多取 1 根，用于昨收判定涨停
         closes_ext = load_recent_closes(lab, vt, latest_date, BREAKOUT_WINDOW + 1)
         closes = (
             closes_ext[-BREAKOUT_WINDOW:]
@@ -543,6 +589,9 @@ def _print_livermore_for_account(
         breakout = is_n_day_breakout(closes, BREAKOUT_WINDOW)
         trigger = breakout_trigger_price(closes, BREAKOUT_WINDOW)
         close = closes[-1] if closes else None
+        _, bar_high = price_cache.get(vt, (None, None))
+        if bar_high is None and close is not None:
+            bar_high = close
         pre_close = closes_ext[-2] if len(closes_ext) >= 2 else None
         at_limit = bool(
             close is not None
@@ -552,6 +601,7 @@ def _print_livermore_for_account(
         enriched = {
             **row,
             "close": close,
+            "high": bar_high,
             "breakout": breakout,
             "closes_n": len(closes),
             "entry_trigger": trigger,
@@ -559,12 +609,130 @@ def _print_livermore_for_account(
         }
         if vt in held:
             watch_rows.append({**enriched, "held": True})
-        elif breakout and at_limit:
-            limit_up_rows.append(enriched)
-        elif breakout:
-            entry_rows.append(enriched)
-        else:
-            watch_rows.append(enriched)
+            continue
+
+        # —— 未启用大盘切换：保持原「突破即买」——
+        if not REGIME_ENTRY_ENABLED:
+            if breakout and at_limit:
+                limit_up_rows.append(enriched)
+            elif breakout:
+                entry_rows.append({**enriched, "entry_tag": "突破即买"})
+            else:
+                watch_rows.append(enriched)
+            continue
+
+        pend = pending.get(vt)
+
+        # 牛市：突破即买；有 pending 也可兑现
+        if is_bull:
+            if (breakout or pend) and at_limit:
+                limit_up_rows.append(enriched)
+                if pend:
+                    pending.pop(vt, None)
+                    pending_dirty = True
+            elif breakout or pend:
+                tag = "牛市突破即买" if breakout else "熊转牛兑现等待"
+                entry_rows.append({**enriched, "entry_tag": tag})
+                if pend:
+                    pending.pop(vt, None)
+                    pending_dirty = True
+            else:
+                watch_rows.append(enriched)
+            continue
+
+        # 熊/震荡：突破后等回调
+        if breakout and not pend:
+            floor = prior_breakout_floor(closes_ext, BREAKOUT_WINDOW)
+            if floor is None:
+                floor = close
+            peak = max(float(bar_high or close or 0), float(close or 0))
+            pending[vt] = {
+                "peak": peak,
+                "floor": float(floor),
+                "since": latest_date.strftime("%Y-%m-%d"),
+            }
+            pending_dirty = True
+            pend = pending[vt]
+            if at_limit:
+                limit_up_rows.append({**enriched, "entry_tag": "熊市等待中(涨停)"})
+            else:
+                wait_rows.append({
+                    **enriched,
+                    "entry_tag": "熊市刚突破·等待回调",
+                    "peak": peak,
+                    "floor": float(floor),
+                    "dd": 0.0,
+                    "buy_line": peak * (1.0 - BEAR_PULLBACK_PCT),
+                })
+            continue
+
+        if pend and close is not None and close > 0:
+            peak = max(float(pend.get("peak") or 0), float(bar_high or 0), close)
+            floor = float(pend.get("floor") or 0)
+            pend["peak"] = peak
+            pending[vt] = pend
+            pending_dirty = True
+            dd = (peak - close) / peak if peak > 0 else 0.0
+            buy_line = peak * (1.0 - BEAR_PULLBACK_PCT)
+
+            if close < floor - 1e-12 or dd >= ENTRY_INVALIDATE_PCT:
+                why = (
+                    f"回撤{dd:.1%}≥{ENTRY_INVALIDATE_PCT:.0%}"
+                    if dd >= ENTRY_INVALIDATE_PCT
+                    else f"跌破底板{floor:.2f}"
+                )
+                cancel_rows.append({**enriched, "entry_tag": f"取消等待·{why}"})
+                pending.pop(vt, None)
+                pending_dirty = True
+            elif dd >= BEAR_PULLBACK_PCT:
+                if at_limit:
+                    limit_up_rows.append({
+                        **enriched,
+                        "entry_tag": f"回调{dd:.1%}到位但涨停",
+                    })
+                else:
+                    entry_rows.append({
+                        **enriched,
+                        "entry_tag": f"熊市回调{dd:.1%}≥{BEAR_PULLBACK_PCT:.0%}建仓",
+                        "peak": peak,
+                        "dd": dd,
+                    })
+                    pending.pop(vt, None)
+                    pending_dirty = True
+            else:
+                wait_rows.append({
+                    **enriched,
+                    "entry_tag": "熊市等待回调",
+                    "peak": peak,
+                    "floor": floor,
+                    "dd": dd,
+                    "buy_line": buy_line,
+                })
+            continue
+
+        # 曾 pending 但已不在 Top5：上面循环只扫 top_candidates；
+        # 掉出 Top5 的 pending 在循环外清理
+        watch_rows.append(enriched)
+
+    # 掉出 Top5 的等待单取消
+    cand_set = set(top_candidates["vt_symbol"].to_list()) if len(top_candidates) else set()
+    for vt in list(pending.keys()):
+        if vt not in cand_set and vt not in held:
+            cancel_rows.append({
+                "vt_symbol": vt,
+                "close": None,
+                "entry_tag": f"取消等待·掉出Top{LIVERMORE_TOP_N}",
+            })
+            pending.pop(vt, None)
+            pending_dirty = True
+
+    if pending_dirty:
+        book["entry_pending"] = pending
+        save_positions(
+            book,
+            note="predict_daily 更新 entry_pending（大盘切换建仓等待）",
+            account=account,
+        )
 
     equity = float(book.get("cash", 0) or 0)
     for vt, pos in held.items():
@@ -575,9 +743,9 @@ def _print_livermore_for_account(
 
     acct = _account_label(account)
     print(
-        f"  利弗莫尔（Top{LIVERMORE_TOP_N} / N={BREAKOUT_WINDOW} / X={ADD_SPACING_PCT:.0%} "
-        f"/ 金字塔={list(PYRAMID_FRACTIONS)}）— 账户: {acct}"
+        f"  利弗莫尔（{rules_summary()}）— 账户: {acct}"
     )
+    print(f"  大盘: {regime_note}")
     print(
         f"  持仓文件: {positions_path}"
         f"  | cash={book.get('cash', 0)}  持仓数={len(held)}  "
@@ -587,7 +755,7 @@ def _print_livermore_for_account(
     if not book.get("updated") and not held:
         print("  提示: 空仓模板已就绪，成交后按 example 填写 positions")
 
-    print(f"  —— 突破建仓 ({len(entry_rows)} 只) ——")
+    print(f"  —— 建议建仓 ({len(entry_rows)} 只) ——")
     if entry_rows:
         for row in entry_rows:
             detail = " / ".join(
@@ -597,16 +765,48 @@ def _print_livermore_for_account(
             close = row.get("close")
             close_s = f"{close:.2f}" if close is not None else "n/a"
             tgt = suggest_target_shares(stock_budget, 1, close) if close else 0
+            tag = row.get("entry_tag", "建仓")
             print(
                 f"    建仓  {row['vt_symbol']} ({_stock_name(row['vt_symbol'])})  "
-                f"收盘={close_s}  建议约{tgt}股(60%档)  →  {detail}"
+                f"收盘={close_s}  建议约{tgt}股  [{tag}]  →  {detail}"
             )
     else:
-        print("    （今日无新突破建仓）")
+        print("    （今日无建仓建议）")
+
+    if REGIME_ENTRY_ENABLED:
+        print(
+            f"  —— 熊市等待回调 ({len(wait_rows)} 只) "
+            f"（回撤≥{BEAR_PULLBACK_PCT:.0%}买 / ≥{ENTRY_INVALIDATE_PCT:.0%}或破底板取消）——"
+        )
+        if wait_rows:
+            for row in wait_rows:
+                close = row.get("close")
+                peak = row.get("peak")
+                buy_line = row.get("buy_line")
+                dd = row.get("dd", 0.0)
+                close_s = f"{close:.2f}" if close is not None else "n/a"
+                print(
+                    f"    等待  {row['vt_symbol']} ({_stock_name(row['vt_symbol'])})  "
+                    f"收盘={close_s}  高点={peak:.2f}  已回撤{dd:.1%}  "
+                    f"买点≤{buy_line:.2f}  底板={row.get('floor', 0):.2f}  "
+                    f"| {row.get('entry_tag', '')}"
+                )
+        else:
+            print("    （无）")
+
+        print(f"  —— 取消等待 ({len(cancel_rows)} 只) ——")
+        if cancel_rows:
+            for row in cancel_rows:
+                print(
+                    f"    取消  {row['vt_symbol']} ({_stock_name(row.get('vt_symbol', ''))})  "
+                    f"| {row.get('entry_tag', '')}"
+                )
+        else:
+            print("    （无）")
 
     print(f"  —— 涨停观望 / 暂不可买 ({len(limit_up_rows)} 只) ——")
     if limit_up_rows:
-        print("     突破信号有效，但收盘涨停难成交，不建议追板；开板后再评估")
+        print("     信号有效，但收盘涨停难成交，不建议追板；开板后再评估")
         for row in limit_up_rows:
             detail = " / ".join(
                 f"{d}日 {_fmt_ret(row.get(f'ret_{d}d')).strip()}"
@@ -623,10 +823,16 @@ def _print_livermore_for_account(
 
     watch_only = [r for r in watch_rows if not r.get("held")]
     print(f"  —— 候选观望 ({len(watch_only)} 只) ——")
-    print(
-        f"     盘中开仓: 现价≥20日高点触发；限价 [触发, 触发×{1 + INTRADAY_MAX_CHASE_PCT:.0%}]；"
-        f"首仓约60%预算 | 无分钟线时现价=最新日线收盘，盘中请手填价"
-    )
+    if REGIME_ENTRY_ENABLED and not is_bull:
+        print(
+            f"     熊市: 先等收盘突破再进入「等待回调」；"
+            f"买点=突破后高点×{1 - BEAR_PULLBACK_PCT:.0%}"
+        )
+    else:
+        print(
+            f"     盘中开仓: 现价≥20日高点触发；限价 [触发, 触发×{1 + INTRADAY_MAX_CHASE_PCT:.0%}]；"
+            f"无分钟线时现价=最新日线收盘"
+        )
     for row in watch_only:
         detail = " / ".join(
             f"{d}日 {_fmt_ret(row.get(f'ret_{d}d')).strip()}"
@@ -637,8 +843,10 @@ def _print_livermore_for_account(
         print(f"    观望  {row['vt_symbol']} ({_stock_name(row['vt_symbol'])})  →  {detail}")
         if trigger is None or close is None or close <= 0:
             continue
+        if REGIME_ENTRY_ENABLED and not is_bull:
+            print(f"           └待突破后登记等待；触发参考≥{trigger:.2f}")
+            continue
         max_chase = trigger * (1.0 + INTRADAY_MAX_CHASE_PCT)
-        # 建议股数按触发价估算（触及后按该价附近成交）
         tgt = suggest_target_shares(stock_budget, 1, trigger) if stock_budget > 0 else 0
         gap_pct = max(0.0, (trigger - close) / trigger * 100) if trigger > 0 else 0.0
         if close >= trigger - 1e-9:
@@ -647,7 +855,7 @@ def _print_livermore_for_account(
             dist = f"现价={close:.2f} 还差{gap_pct:.1f}%"
         print(
             f"           └盘中开仓: ≥{trigger:.2f}  限价≤{max_chase:.2f}  "
-            f"建议约{tgt}股(60%)  {dist}"
+            f"建议约{tgt}股  {dist}"
         )
 
     print(f"  —— 持仓管仓 ({len(held)} 只) ——")
@@ -674,8 +882,15 @@ def _print_livermore_for_account(
                 extra = "  目标0股"
             new_high = float(hint.get("high") or 0)
             old_high = float(pos.get("high", 0) or 0)
+            # 只升不降；减半且「高点重算」时允许把 high 降到减半价
             high_raised = new_high > old_high + 1e-12
-            if high_raised:
+            half_reset = (
+                action == "减半"
+                and TRAIL_RESET_HIGH_ON_HALF
+                and new_high > 0
+                and abs(new_high - old_high) > 1e-12
+            )
+            if high_raised or half_reset:
                 pos["high"] = new_high
                 stored = (book.get("positions") or {}).get(vt)
                 if isinstance(stored, dict):
@@ -691,7 +906,7 @@ def _print_livermore_for_account(
             )
             if price_line:
                 print(f"           └{price_line.lstrip()}")
-            if high_raised:
+            if high_raised or half_reset:
                 print(
                     f"           └ 已更新 {vt} high 记录 {old_high:.2f} → {new_high:.2f}"
                 )
@@ -709,8 +924,15 @@ def _print_livermore_for_account(
         print("    （无持仓；有仓后写入 livermore_positions.json）")
 
 
-def predict(lab: AlphaLab, vt_symbols: list[str], opt_config: dict, *, account: str | None = None) -> None:
-    """预测并输出多持有期选股信号"""
+def compute_daily_signals(
+    lab: AlphaLab,
+    vt_symbols: list[str],
+    opt_config: dict,
+) -> tuple[datetime, pl.DataFrame, pl.DataFrame, set[str]] | None:
+    """
+    计算最新交易日全市场信号与利弗莫尔 TopN 候选。
+    返回 (latest_date, result_sorted, top_candidates, candidate_set)；失败返回 None。
+    """
     print("构建最新因子数据集...")
     df = build_df(lab, vt_symbols)
     print(f"  数据行数: {len(df)}, 日期: {df['datetime'].min()} ~ {df['datetime'].max()}")
@@ -734,7 +956,7 @@ def predict(lab: AlphaLab, vt_symbols: list[str], opt_config: dict, *, account: 
     latest_feat = feat_df.filter(pl.col("datetime") == latest_date)
     if latest_feat.is_empty():
         print(f"✗ 最新日期 {latest_date} 没有因子数据")
-        return
+        return None
 
     result = latest_feat.select(["datetime", "vt_symbol"])
 
@@ -752,13 +974,11 @@ def predict(lab: AlphaLab, vt_symbols: list[str], opt_config: dict, *, account: 
     primary_col = f"ret_{PRIMARY_HORIZON}d"
     if primary_col not in result.columns:
         print(f"✗ 缺少主持有期列 {primary_col}")
-        return
+        return None
 
-    # 兼容旧评估脚本：predicted_return = 主持有期预期
     result = result.with_columns(pl.col(primary_col).alias("predicted_return"))
 
     optim = opt_config["optimized_params"]
-    long_top_n_ratio = optim["long_top_n_ratio"]
     min_signal_threshold = optim.get("min_signal_threshold", 0.0)
 
     pred_min = result["predicted_return"].min()
@@ -768,11 +988,6 @@ def predict(lab: AlphaLab, vt_symbols: list[str], opt_config: dict, *, account: 
     result = result.with_columns(
         ((pl.col("predicted_return") - pred_min) / signal_range).alias("signal")
     ).sort("predicted_return", descending=True)
-
-    n_total = len(result)
-    # 排名表仍用优化配置的 long_top_n_ratio 标 BUY/SELL；利弗莫尔建仓另用 Top5
-    n_long = max(DISPLAY_TOP_N, int(n_total * long_top_n_ratio))
-    n_long = min(n_long, max(1, n_total // 2))
 
     top_candidates = result.head(LIVERMORE_TOP_N)
     if min_signal_threshold > 0:
@@ -784,11 +999,27 @@ def predict(lab: AlphaLab, vt_symbols: list[str], opt_config: dict, *, account: 
                 f"(阈值={min_signal_threshold:.2f})"
             )
 
+    candidate_set = {row["vt_symbol"] for row in top_candidates.iter_rows(named=True)}
+    return latest_date, result, top_candidates, candidate_set
+
+
+def predict(lab: AlphaLab, vt_symbols: list[str], opt_config: dict, *, account: str | None = None) -> None:
+    """预测并输出多持有期选股信号"""
+    computed = compute_daily_signals(lab, vt_symbols, opt_config)
+    if computed is None:
+        return
+    latest_date, result, top_candidates, candidate_set = computed
+
+    optim = opt_config["optimized_params"]
+    long_top_n_ratio = optim["long_top_n_ratio"]
+    n_total = len(result)
+    n_long = max(DISPLAY_TOP_N, int(n_total * long_top_n_ratio))
+    n_long = min(n_long, max(1, n_total // 2))
+
     sell_list = result.tail(DISPLAY_BOTTOM_N).sort(
         "predicted_return", descending=False
     )
 
-    candidate_set = {row["vt_symbol"] for row in top_candidates.iter_rows(named=True)}
     accounts = [account] if account is not None else all_prediction_accounts()
 
     books: dict[str | None, dict] = {}

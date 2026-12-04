@@ -40,6 +40,32 @@ from vnpy.trader.object import BarData, TradeData
 
 from backtest_replay_store import save_engine_replay
 from datafeed import download_daily_data
+from livermore_rules import (
+    ADD_NOTIONAL_FRAC,
+    ADD_SPACING_GRID,
+    ADD_SPACING_PCT,
+    BREAKOUT_WINDOW,
+    BUY_NOTIONAL_MIN,
+    EARLY_ZONE_ARM_PCT,
+    EARLY_ZONE_GIVEBACK_PCT,
+    EARLY_ZONE_GIVEBACK_WHEN_ON,
+    INITIAL_CAPITAL,
+    MAX_HOLDINGS,
+    MAX_PYRAMID_STAGE,
+    MIN_LOT,
+    PYRAMID_FRACTIONS,
+    STOP_LOSS_PCT,
+    TRAIL_ACTIVATE_PCT,
+    TRAIL_PULLBACK_PCT,
+    TRAIL_RESET_HIGH_ON_HALF,
+    LIVERMORE_TOP_N as TOP_N,
+    early_zone_off_setting,
+    early_zone_on_setting,
+    format_early_zone_recommendation,
+    official_livermore_setting,
+    recommend_early_zone,
+    rules_summary,
+)
 from signal_source import load_signal_parquet, resolve_prefix
 from stock_universe import STOCK_LIST
 
@@ -52,12 +78,7 @@ TRAIN_START = "2023-01-01"
 TRAIN_END = "2025-06-28"
 
 LOOKBACK_DAYS = 90
-INITIAL_CAPITAL = 200_000         # 回测资金
 ANNUAL_TRADING_DAYS = 250
-TOP_N = 5                         # 信号候选 / 最多持仓只数
-MAX_HOLDINGS = 5
-MIN_LOT = 100                     # A 股整手
-BUY_NOTIONAL_MIN = 10_000         # 单次买入金额下限（无上限）
 
 # 现行 A 股常见口径：佣金万2（买卖）、印花税万5（仅卖）、过户费十万分之一（买卖）；不免最低5元
 COMMISSION_RATE = 0.0002
@@ -83,20 +104,9 @@ def sell_fee_rate(
 COMMISSION_RATE_BUY = buy_fee_rate()
 COMMISSION_RATE_SELL = sell_fee_rate()
 
-BREAKOUT_WINDOW = 20
-# 首仓用满「现金/剩余名额」；加仓用剩余现金×比例，不要求仍在 Top5
-PYRAMID_FRACTIONS = (1.0,)
-ADD_SPACING_GRID = [0.05, 0.08, 0.10]
-ADD_NOTIONAL_FRAC = 0.25  # 加仓：可用现金×25%（且≥1万）
-
-STOP_LOSS_PCT = 0.07
-TRAIL_ACTIVATE_PCT = 0.15
-TRAIL_PULLBACK_PCT = 0.08
-# 早期盈利区 (+3%~+15%)：峰值浮盈达 arm 后、移动止盈激活前，从高点回撤 X% → 清仓
-EARLY_ZONE_ARM_PCT = 0.03
-EARLY_ZONE_MAX_PCT = TRAIL_ACTIVATE_PCT  # 与移动止盈激活线一致，之上交给 15%/8% 规则
+# 早期区回撤网格 / 固定锁利线：仅实验脚本使用
+EARLY_ZONE_MAX_PCT = TRAIL_ACTIVATE_PCT
 EARLY_ZONE_PULLBACK_GRID = [0.02, 0.03, 0.05, 0.08, 0.10]
-# 盈利锁利（固定回落线）：曾浮盈 ≥3% 后回撤至 ≤1% → 清仓（旧测试）
 PROFIT_LOCK_ARM_PCT = 0.03
 PROFIT_LOCK_EXIT_PCT = 0.01
 
@@ -308,6 +318,14 @@ class LivermoreStrategy(AlphaStrategy):
     early_zone_pullback_pct = 0.0  # >0 启用：+arm~+trail 区间从高点回撤此比例 → 清仓
     early_zone_giveback_pct = 0.0  # >0 启用：早期区吐回峰值利润的此比例 → 清仓
     trail_giveback_pct = 0.0       # >0 启用：+15% 后吐回峰值利润的此比例 → 减半/清
+    # True：减半当日把持仓高点收到减半价，剩仓再从新高点回撤 trail_pullback 才清
+    trail_reset_high_on_half = TRAIL_RESET_HIGH_ON_HALF
+    # True：减半后仍允许按原加仓逻辑加仓（stage<MAX 且相对 last_buy 涨满间距）；官方默认 False
+    allow_add_after_half = False
+    # True（方案1）：减半时 last_buy←减半价、stage←1，且减半后仍可按间距加仓；官方默认 False
+    reset_add_anchor_on_half = False
+    # True（方案4）：减半后清 halved，高点/加仓锚点收到减半价、stage←1，剩仓当新仓再走加仓→减半
+    restart_cycle_on_half = False
 
     def on_init(self) -> None:
         self.cost_basis: dict[str, float] = {}
@@ -347,6 +365,8 @@ class LivermoreStrategy(AlphaStrategy):
             if self.trail_giveback_pct > 0
             else f" 移动A/B={self.trail_activate_pct:.0%}/{self.trail_pullback_pct:.0%}"
         )
+        if self.trail_reset_high_on_half:
+            trail_msg += " 减半后高点重算"
         self.write_log(
             f"利弗莫尔策略初始化 N={self.breakout_window} X={self.add_spacing_pct:.0%} "
             f"金字塔={self.pyramid_fractions} SL={self.stop_loss_pct:.0%}"
@@ -489,6 +509,22 @@ class LivermoreStrategy(AlphaStrategy):
                         f"后回撤{self.trail_pullback_pct:.0%}"
                     )
                 if hit:
+                    # 方案4：每次回撤触发都减半，然后清 halved、当新仓（可再加仓→再减半）
+                    if self.restart_cycle_on_half:
+                        half = round_lot(pos // 2)
+                        targets[vt_symbol] = half
+                        self.half_count += 1
+                        if half <= 0:
+                            reasons[vt_symbol] = f"{trail_desc}清仓"
+                            self.trail_clear_count += 1
+                        else:
+                            self.halved[vt_symbol] = False
+                            self.high_price[vt_symbol] = price
+                            self.last_buy_price[vt_symbol] = price
+                            self.pyramid_stage[vt_symbol] = 1
+                            reasons[vt_symbol] = f"{trail_desc}减半并开新周期"
+                        continue
+
                     if not self.halved.get(vt_symbol, False):
                         half = round_lot(pos // 2)
                         # 不足一手则直接清仓
@@ -499,7 +535,17 @@ class LivermoreStrategy(AlphaStrategy):
                             reasons[vt_symbol] = f"{trail_desc}清仓"
                             self.trail_clear_count += 1
                         else:
-                            reasons[vt_symbol] = f"{trail_desc}减半"
+                            note = f"{trail_desc}减半"
+                            if self.trail_reset_high_on_half:
+                                # 剩仓以减半价为新峰值，再回撤才清
+                                self.high_price[vt_symbol] = price
+                                note += "并重算高点"
+                            if self.reset_add_anchor_on_half:
+                                # 方案1：加仓锚点收到减半价，档位回1，便于剩仓再涨间距后加回
+                                self.last_buy_price[vt_symbol] = price
+                                self.pyramid_stage[vt_symbol] = 1
+                                note += "并重置加仓锚点"
+                            reasons[vt_symbol] = note
                     else:
                         targets[vt_symbol] = 0
                         reasons[vt_symbol] = f"{trail_desc}减半后再清仓"
@@ -507,20 +553,24 @@ class LivermoreStrategy(AlphaStrategy):
                     continue
 
             # 持仓默认保持手数；涨够间距可加仓（不要求仍在 Top5）
+            # 官方：已减半则不加；allow_add_after_half / reset_add_anchor_on_half 时减半后仍可加
             stage = self.pyramid_stage.get(vt_symbol, 1)
-            if (
-                ADD_NOTIONAL_FRAC > 0
-                and not self.halved.get(vt_symbol, False)
-                and stage < 2
-            ):
+            halved = self.halved.get(vt_symbol, False)
+            can_add = (
+                (not halved)
+                or self.allow_add_after_half
+                or self.reset_add_anchor_on_half
+            )
+            if ADD_NOTIONAL_FRAC > 0 and can_add and stage < MAX_PYRAMID_STAGE:
                 last_buy = self.last_buy_price.get(vt_symbol, cost)
                 if last_buy > 0 and price >= last_buy * (1.0 + self.add_spacing_pct):
                     add_sh = buy_shares_for_notional(add_budget, price)
                     if add_sh >= MIN_LOT:
-                        self.pyramid_stage[vt_symbol] = 2
+                        self.pyramid_stage[vt_symbol] = MAX_PYRAMID_STAGE
                         targets[vt_symbol] = round_lot(pos) + add_sh
+                        tag = "（减半后再加）" if halved else ""
                         reasons[vt_symbol] = (
-                            f"相对上次买入涨满{self.add_spacing_pct:.0%}加仓"
+                            f"相对上次买入涨满{self.add_spacing_pct:.0%}加仓{tag}"
                         )
                         continue
 
@@ -547,11 +597,14 @@ class LivermoreStrategy(AlphaStrategy):
             else:
                 self.add_count += 1
                 if not reason:
-                    reason = f"相对上次买入涨满{self.add_spacing_pct:.0%}加仓"
+                    tag = "（减半后再加）" if self.halved.get(vt_symbol, False) else ""
+                    reason = f"相对上次买入涨满{self.add_spacing_pct:.0%}加仓{tag}"
         elif not reason:
             reason = "策略卖出"
         if trade.tradeid:
             self.trade_reason_by_id[str(trade.tradeid)] = reason
+            if getattr(trade, "vt_tradeid", None):
+                self.trade_reason_by_id[str(trade.vt_tradeid)] = reason
         update_cost_and_high(self, trade)
 
 
@@ -704,13 +757,14 @@ def main() -> None:
         f"回撤={stats_b.get('max_ddpercent', float('nan')):.2f}%"
     )
 
-    print("\n[4/4] 利弗莫尔网格回测...")
+    print("\n[4/4] 利弗莫尔网格回测（官方规则 + X 网格）...")
+    print(f"  官方: {rules_summary()}")
     liver_rows = []
     for i, x in enumerate(ADD_SPACING_GRID, 1):
         print(f"  ({i}/{len(ADD_SPACING_GRID)}) X={x:.0%} ...", flush=True)
         stats, engine = run_one(
             lab, vt_symbols, signal_df, LivermoreStrategy,
-            {"add_spacing_pct": x},
+            official_livermore_setting(x),
         )
         st = engine.strategy
         row = {
@@ -777,79 +831,92 @@ def main() -> None:
     )
 
     best_x = best["X"]
-    print(f"\n[5/5] 盈利锁利规则对比 (X={best_x:.0%})...")
+    print(f"\n[5/5] 早期区开关对照 + 官方落盘 (X={best_x:.0%})...")
+    base_setting = official_livermore_setting(best_x)
+    off_setting = early_zone_off_setting(best_x)
+    on_setting = early_zone_on_setting(best_x)
+    stats_lm_base, eng_base = run_one(
+        lab, vt_symbols, signal_df, LivermoreStrategy, base_setting
+    )
+    official_on = abs(base_setting.get("early_zone_giveback_pct", 0) or 0) > 1e-12
+    if official_on:
+        stats_on, eng_on = stats_lm_base, eng_base
+        stats_off, eng_off = run_one(
+            lab, vt_symbols, signal_df, LivermoreStrategy, off_setting
+        )
+    else:
+        stats_off, eng_off = stats_lm_base, eng_base
+        stats_on, eng_on = run_one(
+            lab, vt_symbols, signal_df, LivermoreStrategy, on_setting
+        )
+
+    print("\n" + "=" * 98)
+    print(f"  早期区 关 vs 开 (吐回{EARLY_ZONE_GIVEBACK_WHEN_ON:.0%})  X={best_x:.0%}")
+    print("=" * 98)
+    _line("早期区=关", stats_off)
+    _line(f"早期区吐回{EARLY_ZONE_GIVEBACK_WHEN_ON:.0%}", stats_on)
+    st_off, st_on = eng_off.strategy, eng_on.strategy
     print(
-        f"  规则: 峰值浮盈 ≥{PROFIT_LOCK_ARM_PCT:.0%} 后，"
-        f"回落到 ≤{PROFIT_LOCK_EXIT_PCT:.0%} → 清仓"
+        f"  关: 止损={getattr(st_off, 'stop_count', 0)} 减半={getattr(st_off, 'half_count', 0)} "
+        f"回撤清={getattr(st_off, 'trail_clear_count', 0)} 早期清={getattr(st_off, 'early_zone_exit_count', 0)}"
     )
     print(
-        "  原策略: 此区间不会卖，除非 -7% 止损 或 +15% 后回撤 8% 移动止盈"
+        f"  开: 止损={getattr(st_on, 'stop_count', 0)} 减半={getattr(st_on, 'half_count', 0)} "
+        f"回撤清={getattr(st_on, 'trail_clear_count', 0)} 早期清={getattr(st_on, 'early_zone_exit_count', 0)}"
     )
-    base_setting = {"add_spacing_pct": best_x}
+    early_rec = recommend_early_zone(
+        sharpe_off=float(stats_off.get("sharpe_ratio") or float("nan")),
+        sharpe_on=float(stats_on.get("sharpe_ratio") or float("nan")),
+        annual_off=float(stats_off.get("annual_return") or float("nan")),
+        annual_on=float(stats_on.get("annual_return") or float("nan")),
+    )
+    print()
+    print(format_early_zone_recommendation(early_rec))
+
+    early_zone_compare = {
+        "X": best_x,
+        "giveback_when_on": EARLY_ZONE_GIVEBACK_WHEN_ON,
+        "off": {
+            **pick_stats(stats_off),
+            "stop_count": getattr(st_off, "stop_count", 0),
+            "half_count": getattr(st_off, "half_count", 0),
+            "trail_clear_count": getattr(st_off, "trail_clear_count", 0),
+            "early_zone_exit_count": getattr(st_off, "early_zone_exit_count", 0),
+        },
+        "on": {
+            **pick_stats(stats_on),
+            "stop_count": getattr(st_on, "stop_count", 0),
+            "half_count": getattr(st_on, "half_count", 0),
+            "trail_clear_count": getattr(st_on, "trail_clear_count", 0),
+            "early_zone_exit_count": getattr(st_on, "early_zone_exit_count", 0),
+        },
+        "recommendation": early_rec,
+    }
+
+    # 保留固定锁利线实验对照（相对官方）
     lock_setting = {
-        "add_spacing_pct": best_x,
+        **early_zone_off_setting(best_x),
         "profit_lock_arm_pct": PROFIT_LOCK_ARM_PCT,
         "profit_lock_exit_pct": PROFIT_LOCK_EXIT_PCT,
     }
-    stats_lm_base, eng_base = run_one(lab, vt_symbols, signal_df, LivermoreStrategy, base_setting)
-    stats_lm_lock, eng_lock = run_one(lab, vt_symbols, signal_df, LivermoreStrategy, lock_setting)
-    st_base = eng_base.strategy
+    stats_lm_lock, eng_lock = run_one(
+        lab, vt_symbols, signal_df, LivermoreStrategy, lock_setting
+    )
     st_lock = eng_lock.strategy
     profit_lock_compare = {
         "X": best_x,
         "profit_lock_arm": PROFIT_LOCK_ARM_PCT,
         "profit_lock_exit": PROFIT_LOCK_EXIT_PCT,
-        "original": {
-            **pick_stats(stats_lm_base),
-            "stop_count": getattr(st_base, "stop_count", 0),
-            "half_count": getattr(st_base, "half_count", 0),
-            "trail_clear_count": getattr(st_base, "trail_clear_count", 0),
-            "profit_lock_count": 0,
-        },
+        "official": pick_stats(stats_lm_base),
         "with_profit_lock": {
             **pick_stats(stats_lm_lock),
-            "stop_count": getattr(st_lock, "stop_count", 0),
-            "half_count": getattr(st_lock, "half_count", 0),
-            "trail_clear_count": getattr(st_lock, "trail_clear_count", 0),
             "profit_lock_count": getattr(st_lock, "profit_lock_count", 0),
-        },
-        "delta": {
-            "annual_return": stats_lm_lock.get("annual_return", 0) - stats_lm_base.get("annual_return", 0),
-            "sharpe_ratio": stats_lm_lock.get("sharpe_ratio", 0) - stats_lm_base.get("sharpe_ratio", 0),
-            "max_ddpercent": stats_lm_lock.get("max_ddpercent", 0) - stats_lm_base.get("max_ddpercent", 0),
-            "total_trade_count": stats_lm_lock.get("total_trade_count", 0) - stats_lm_base.get("total_trade_count", 0),
         },
     }
 
-    print("\n" + "=" * 98)
-    print(f"  盈利锁利 vs 原利弗莫尔 (X={best_x:.0%})")
-    print("=" * 98)
-    _line(f"原利弗莫尔 X={best_x:.0%}", stats_lm_base)
-    _line(
-        f"利弗莫尔+锁利 {PROFIT_LOCK_ARM_PCT:.0%}→{PROFIT_LOCK_EXIT_PCT:.0%}",
-        stats_lm_lock,
-    )
-    print(
-        f"\n  原策略退出: 止损={profit_lock_compare['original']['stop_count']} "
-        f"减半={profit_lock_compare['original']['half_count']} "
-        f"回撤清={profit_lock_compare['original']['trail_clear_count']}"
-    )
-    print(
-        f"  加锁利后: 止损={profit_lock_compare['with_profit_lock']['stop_count']} "
-        f"减半={profit_lock_compare['with_profit_lock']['half_count']} "
-        f"回撤清={profit_lock_compare['with_profit_lock']['trail_clear_count']} "
-        f"锁利清={profit_lock_compare['with_profit_lock']['profit_lock_count']}"
-    )
-    print(
-        f"  Δ年化={profit_lock_compare['delta']['annual_return']:+.2f}%  "
-        f"Δ夏普={profit_lock_compare['delta']['sharpe_ratio']:+.2f}  "
-        f"Δ回撤={profit_lock_compare['delta']['max_ddpercent']:+.2f}%  "
-        f"Δ成交={profit_lock_compare['delta']['total_trade_count']:+}"
-    )
-
     replay_dir = None
     if args.save_replay:
-        print(f"\n[6/6] 落盘回放数据（最优 X={best_x:.0%}，原利弗莫尔）...")
+        print(f"\n[6/6] 落盘回放数据（最优 X={best_x:.0%}，官方规则）...")
         try:
             replay_dir = save_engine_replay(
                 eng_base,
@@ -860,6 +927,8 @@ def main() -> None:
                 stats=pick_stats(stats_lm_base),
                 extra_meta={
                     "period": {"train": [TRAIN_START, TRAIN_END], "backtest": [BACKTEST_START, BACKTEST_END]},
+                    "rules": rules_summary(),
+                    "early_zone_giveback": EARLY_ZONE_GIVEBACK_PCT,
                     "top_n": TOP_N,
                     "max_holdings": MAX_HOLDINGS,
                     "buy_notional_min": BUY_NOTIONAL_MIN,
@@ -898,6 +967,9 @@ def main() -> None:
                     "trail_activate": TRAIL_ACTIVATE_PCT,
                     "trail_pullback": TRAIL_PULLBACK_PCT,
                     "add_spacing_grid": ADD_SPACING_GRID,
+                    "rules": rules_summary(),
+                    "early_zone_giveback": EARLY_ZONE_GIVEBACK_PCT,
+                    "early_zone_giveback_when_on": EARLY_ZONE_GIVEBACK_WHEN_ON,
                     "profit_lock_arm": PROFIT_LOCK_ARM_PCT,
                     "profit_lock_exit": PROFIT_LOCK_EXIT_PCT,
                     "commission_rate": args.commission_rate,
@@ -911,6 +983,7 @@ def main() -> None:
                 "baseline_B_trail": pick_stats(stats_b),
                 "livermore_grid": liver_rows,
                 "best_by_sharpe": best,
+                "early_zone_compare": early_zone_compare,
                 "profit_lock_compare": profit_lock_compare,
                 "replay_dir": str(replay_dir) if replay_dir else None,
             },

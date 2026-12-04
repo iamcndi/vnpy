@@ -1,0 +1,98 @@
+{
+  "start": "2023-11-30",
+  "end": "2026-11-28",
+  "capital": 500000.0,
+  "weekly_budget": 2000.0,
+  "etfs": [
+    {
+      "vt_symbol": "588000.SSE",
+      "name": "科创50"
+    },
+    {
+      "vt_symbol": "159915.SZSE",
+      "name": "创业板ETF"
+    },
+    {
+      "vt_symbol": "512100.SSE",
+      "name": "中证1000"
+    },
+    {
+      "vt_symbol": "512480.SSE",
+      "name": "半导体"
+    },
+    {
+      "vt_symbol": "518880.SSE",
+      "name": "黄金"
+    },
+    {
+      "vt_symbol": "513100.SSE",
+      "name": "纳指"
+    }
+  ],
+  "valuation_notes": {
+    "512100.SSE": "pe:index:中证1000",
+    "159915.SZSE": "pe:market:创业板",
+    "588000.SSE": "pe:market:科创版",
+    "512480.SSE": "price_proxy",
+    "518880.SSE": "price_proxy",
+    "513100.SSE": "price_proxy"
+  },
+  "decision_weeks": 155,
+  "rules": {
+    "Z": {
+      "annual_return": 14.0316362250345,
+      "total_return": 40.69174505260005,
+      "sharpe_ratio": 0.5675310955933379,
+      "max_ddpercent": -47.9227619536396,
+      "return_drawdown_ratio": 0.34349083700121474,
+      "end_balance": 703458.7252630002,
+      "total_trade_count": "265",
+      "buy_count": 265,
+      "sell_count": 0
+    },
+    "A": {
+      "annual_return": 26.534638964642934,
+      "total_return": 76.95045299746451,
+      "sharpe_ratio": 1.0071503062620282,
+      "max_ddpercent": -18.32520908045916,
+      "return_drawdown_ratio": 3.0302866040903775,
+      "end_balance": 884752.2649873225,
+      "total_trade_count": "309",
+      "buy_count": 271,
+      "sell_count": 38
+    },
+    "B": {
+      "annual_return": -0.045975141942868204,
+      "total_return": -0.1333279116343178,
+      "sharpe_ratio": 0.0030237436902324807,
+      "max_ddpercent": -5.7026349444578965,
+      "return_drawdown_ratio": -0.02207819698638908,
+      "end_balance": 499333.36044182844,
+      "total_trade_count": "536",
+      "buy_count": 420,
+      "sell_count": 116
+    },
+    "C": {
+      "annual_return": 7.139102537525956,
+      "total_return": 20.70339735882527,
+      "sharpe_ratio": 0.708201292764982,
+      "max_ddpercent": -15.426934354569378,
+      "return_drawdown_ratio": 0.9845800393079981,
+      "end_balance": 603516.9867941263,
+      "total_trade_count": "799",
+      "buy_count": 729,
+      "sell_count": 70
+    },
+    "D": {
+      "annual_return": 0.42420881521352183,
+      "total_return": 1.2302055641192133,
+      "sharpe_ratio": 0.2769375043116783,
+      "max_ddpercent": -2.5796692838178203,
+      "return_drawdown_ratio": 0.4729488533517708,
+      "end_balance": 506151.02782059606,
+      "total_trade_count": "488",
+      "buy_count": 343,
+      "sell_count": 145
+    }
+  }
+}

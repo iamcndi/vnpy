@@ -105,7 +105,7 @@ def show_positions_help() -> None:
     print("    high      持仓以来最高价（只升不降）")
     print("    last_buy  上次买入价（加仓判断）")
     print("    stage     金字塔档位：1=首仓 2=加满")
-    print("    halved    是否已移动止盈减半")
+    print("    halved    是否已移动止盈减半（官方：减半后 high 收到减半价）")
     print("\n  改完后回到菜单 → 每日实盘 → 保存持仓快照，记入历史。")
     print(f"{'=' * 60}")
 
@@ -372,6 +372,35 @@ def action_paper_trade_ui() -> None:
     run_script("app_paper_trade.py")
 
 
+def action_sim_auto_daily() -> None:
+    from paper_trade import AUTO_SIM_ACCOUNT, ensure_auto_sim_account, list_manual_sim_accounts
+
+    acc = ensure_auto_sim_account()
+    manuals = list_manual_sim_accounts()
+    print("  流水线: 更新日线 → 算信号 → 自动仓指令")
+    print(f"  自动仓: {acc}")
+    if manuals:
+        print(f"  练习仓: {', '.join(manuals)}（不受本流水线影响）")
+    use_default = read_yes_no(f"写入专用自动仓 {AUTO_SIM_ACCOUNT}?", default=True)
+    args: list[str] = []
+    if use_default:
+        args.extend(["--account", AUTO_SIM_ACCOUNT])
+    else:
+        raw = read_line("指定其他模拟账户名（不推荐）")
+        if not raw.strip():
+            print("  已取消")
+            return
+        args.extend(["--account", raw.strip()])
+    do_exec = read_yes_no("真正成交写入账本?（否=仅预览全流程）", default=False)
+    if do_exec:
+        args.append("--execute")
+        if read_yes_no("若今日已跑过仍强制重跑?", default=False):
+            args.append("--force")
+    if read_yes_no("跳过日线下载?", default=False):
+        args.append("--skip-download")
+    run_script("sim_auto_daily.py", *args)
+
+
 def action_backtest_replay_ui() -> None:
     print("  启动回测交易回放 Web：http://127.0.0.1:7861")
     print("  数据来自 alpha_data/backtest_replay/（利弗莫尔回测默认落盘）")
@@ -384,14 +413,16 @@ MENU_DAILY = [
     ("2", "盘中开仓/加仓扫描", action_intraday_add),
     ("3", "当日盈亏", action_daily_pnl),
     ("4", "模拟操盘 Web", action_paper_trade_ui),
-    ("5", "更新持仓（JSON 路径与格式说明）", show_positions_help),
-    ("6", "保存持仓快照", action_snapshot),
-    ("7", "单票趋势检查", action_check_trend),
-    ("8", "查看历史流水", action_snapshot_list),
-    ("9", "创建账户", action_create_account),
-    ("10", "修改账户名", action_rename_account),
-    ("11", "删除账户", action_delete_account),
-    ("12", "列出所有账户", action_list_accounts),
+    ("5", "日频自动流水线（更新→信号→模拟_自动）", action_sim_auto_daily),
+    ("6", "每日 ETF 定投计划（估值分位）", lambda: run_script("fund_dca_daily.py")),
+    ("7", "更新持仓（JSON 路径与格式说明）", show_positions_help),
+    ("8", "保存持仓快照", action_snapshot),
+    ("9", "单票趋势检查", action_check_trend),
+    ("10", "查看历史流水", action_snapshot_list),
+    ("11", "创建账户", action_create_account),
+    ("12", "修改账户名", action_rename_account),
+    ("13", "删除账户", action_delete_account),
+    ("14", "列出所有账户", action_list_accounts),
 ]
 
 MENU_TRAIN = [
@@ -404,8 +435,12 @@ MENU_BACKTEST = [
     ("1", "ML 等权 Top 1/3（基准）", lambda: run_script("backtest_1y.py")),
     ("2", "ML + 固定止损止盈", lambda: run_script("backtest_1y_sltp.py")),
     ("3", "ML + 移动止盈 + 组合回撤熔断", lambda: run_script("backtest_1y_circuit.py")),
-    ("4", "利弗莫尔（20万/最多5只/首仓满额）", lambda: run_script("backtest_1y_livermore.py")),
-    ("5", "回测交易回放 Web", action_backtest_replay_ui),
+    ("4", "利弗莫尔（官方规则/20万/最多5只）", lambda: run_script("backtest_1y_livermore.py")),
+    ("5", "退出规则一维网格", lambda: run_script("backtest_exit_rule_grid.py")),
+    ("6", "回测交易回放 Web", action_backtest_replay_ui),
+    ("7", "ETF 智能定投回测（Z/A/B/C/D）", lambda: run_script("backtest_fund_dca.py")),
+    ("8", "突破后回调建仓对比（近两年）", lambda: run_script("backtest_breakout_pullback.py")),
+    ("9", "大盘牛熊切换建仓对比", lambda: run_script("backtest_regime_entry.py")),
 ]
 
 MENU_OTHER = [
@@ -416,6 +451,7 @@ MENU_OTHER = [
     ("5", "早期+移动止盈吐回（实验）", lambda: run_script("backtest_trail_giveback.py")),
     ("6", "早期盈利区扩展（实验）", lambda: run_script("backtest_early_zone_extended.py")),
     ("7", "止盈策略对比（实验）", lambda: run_script("backtest_profit_lock_compare.py")),
+    ("8", "减半后高点重算 vs 旧同线（对照）", lambda: run_script("backtest_trail_reset_on_half.py")),
 ]
 
 MENU_ROOT = [

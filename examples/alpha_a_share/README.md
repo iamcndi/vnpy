@@ -87,6 +87,20 @@ Python 解释器统一用：
 | 涨停/跌停 | 收盘涨停拒买；收盘跌停拒卖 |
 | 账本 | `alpha_data/accounts/<模拟_xxx>/livermore_positions.json` |
 
+### 日频自动流水线（更新 → 信号 → 模拟_自动）
+
+一条龙：增量日线 → ML 信号（保存至 AlphaLab）→ 对专用自动仓 **`模拟_自动`** 生成/执行利弗莫尔指令。与 **`模拟_练习*`** 手动训练仓分开。**默认只预览**，加 `--execute` 才成交。不碰实盘。
+
+```bash
+# 预览全流程（默认账户=模拟_自动）
+.venv/bin/python examples/alpha_a_share/sim_auto_daily.py
+
+# 真正成交
+.venv/bin/python examples/alpha_a_share/sim_auto_daily.py --execute
+```
+
+也可从 `menu.py` → 每日实盘 →「日频自动流水线」。
+
 ---
 
 ## 二、模型训练与优化

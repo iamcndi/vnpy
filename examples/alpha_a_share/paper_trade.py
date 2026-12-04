@@ -38,6 +38,9 @@ ALPHA_LAB_PATH = Path(PROJECT_DIR) / "alpha_data"
 DAILY_DIR = ALPHA_LAB_PATH / "daily"
 
 SIM_PREFIX = STORE_SIM_PREFIX
+# 日频自动下单专用仓（与「模拟_练习*」手动训练仓分开）
+AUTO_SIM_ACCOUNT = f"{SIM_PREFIX}自动"
+AUTO_SIM_INITIAL_CASH = 200_000.0
 COMMISSION_RATE_BUY = 0.00025
 COMMISSION_RATE_SELL = 0.00125
 
@@ -73,6 +76,21 @@ def ensure_sim_account_name(name: str) -> str:
 
 def list_sim_accounts() -> list[str]:
     return [a for a in list_accounts(include_sim=True) if a.startswith(SIM_PREFIX)]
+
+
+def list_manual_sim_accounts() -> list[str]:
+    """手动训练用模拟账户（排除日频自动专用仓）。"""
+    return [a for a in list_sim_accounts() if a != AUTO_SIM_ACCOUNT]
+
+
+def ensure_auto_sim_account(*, cash: float | None = None) -> str:
+    """确保「模拟_自动」存在；不存在则按初始资金创建空仓。"""
+    acc = AUTO_SIM_ACCOUNT
+    if acc in list_sim_accounts():
+        return acc
+    init = AUTO_SIM_INITIAL_CASH if cash is None else float(cash)
+    create_sim_account("自动", cash=init, updated=date.today().isoformat())
+    return acc
 
 
 def create_sim_account(

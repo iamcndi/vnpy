@@ -38,8 +38,17 @@ from vnpy.trader.constant import Interval
 from check_trend import normalize_vt_symbol, stock_name
 from datafeed import download_daily_data
 from livermore_positions_store import all_prediction_accounts, load_positions
-from predict_daily import (
+from livermore_rules import (
+    ADD_NOTIONAL_FRAC,
     ADD_SPACING_PCT,
+    BEAR_PULLBACK_PCT,
+    BUY_NOTIONAL_MIN,
+    ENTRY_INVALIDATE_PCT,
+    MAX_PYRAMID_STAGE,
+    REGIME_ENTRY_ENABLED,
+)
+from market_regime import is_hs300_bull
+from predict_daily import (
     BREAKOUT_WINDOW,
     INTRADAY_MAX_CHASE_PCT,
     LIVERMORE_TOP_N,
@@ -53,6 +62,7 @@ from predict_daily import (
     is_n_day_breakout,
     load_latest_bar_prices,
     load_recent_closes,
+    round_lot,
     suggest_target_shares,
 )
 from stock_universe import STOCK_LIST
@@ -128,12 +138,12 @@ def classify_add_status(
     eligible: bool,
     stop_px: float,
 ) -> str:
+    # 加仓不要求仍在 Top5（in_top5 保留参数兼容调用方）
+    _ = in_top5
     if not eligible:
         return "不可加"
     if price <= stop_px:
         return "止损区"
-    if not in_top5:
-        return "掉出Top5"
     if price >= trigger:
         return "可加仓"
     gap = (trigger - price) / trigger if trigger > 0 else 1.0
@@ -170,16 +180,20 @@ def scan_position(
         return None
 
     in_top5 = vt in top5
-    eligible = not halved and stage < len(PYRAMID_FRACTIONS)
+    eligible = not halved and stage < MAX_PYRAMID_STAGE
     trigger = last_buy * (1.0 + ADD_SPACING_PCT)
     max_chase = trigger * (1.0 + INTRADAY_MAX_CHASE_PCT)
     stop_px = cost * (1.0 - STOP_LOSS_PCT)
 
     equity = estimate_equity(book, {vt: price}, default_price=price, focus_vt=vt)
     stock_budget = equity / LIVERMORE_TOP_N if equity > 0 else 0.0
-    next_stage = stage + 1
-    tgt_shares = suggest_target_shares(stock_budget, next_stage, price) if eligible else 0
-    add_shares = max(0, tgt_shares - shares) if eligible else 0
+    cash = float(book.get("cash", 0) or 0)
+    add_notional = cash * ADD_NOTIONAL_FRAC
+    if eligible and price > 0 and add_notional >= BUY_NOTIONAL_MIN:
+        add_shares = round_lot(add_notional / price)
+    else:
+        add_shares = 0
+    tgt_shares = shares + add_shares if eligible else shares
 
     action, note, hint = evaluate_held_action(pos, price, bar_high, in_top5)
     status = classify_add_status(
@@ -364,6 +378,36 @@ def scan_entry_accounts(
             if price >= trigger - 1e-9:
                 gap_pct = 0.0
 
+            # 大盘熊市：突破后等回调，不把「已收盘突破」当即买
+            note_extra = ""
+            if REGIME_ENTRY_ENABLED:
+                bull, _ = is_hs300_bull(end_dt)
+                if not bull:
+                    pend = (book.get("entry_pending") or {}).get(vt) or {}
+                    peak = float(pend.get("peak") or price)
+                    buy_line = peak * (1.0 - BEAR_PULLBACK_PCT)
+                    floor = float(pend.get("floor") or trigger)
+                    if price < floor - 1e-12 or (
+                        peak > 0 and (peak - price) / peak >= ENTRY_INVALIDATE_PCT
+                    ):
+                        status = "熊市取消等待"
+                        note_extra = "回撤过大或破底板"
+                        tgt = 0
+                    elif pend and price <= buy_line + 1e-9:
+                        status = "熊市回调可买"
+                        limit_lo = price
+                        ref_px = price
+                        max_chase = price * (1.0 + INTRADAY_MAX_CHASE_PCT)
+                        tgt = suggest_target_shares(stock_budget, 1, ref_px)
+                        note_extra = f"高点{peak:.2f} 买点≤{buy_line:.2f}"
+                    elif already or pend:
+                        status = "熊市等待回调"
+                        note_extra = f"买点≤{buy_line:.2f}（高点回撤{BEAR_PULLBACK_PCT:.0%}）"
+                        tgt = 0
+                    elif status in ("可开仓", "已收盘突破"):
+                        status = "熊市等待突破后回调"
+                        tgt = 0
+
             rows.append(
                 {
                     "account": acc,
@@ -380,7 +424,9 @@ def scan_entry_accounts(
                     "status": status,
                     "gap_pct": gap_pct,
                     "limit_up": at_limit,
-                    "entry_now": status in ("可开仓", "已收盘突破") and tgt >= MIN_LOT,
+                    "note_extra": note_extra,
+                    "entry_now": status in ("可开仓", "已收盘突破", "熊市回调可买")
+                    and tgt >= MIN_LOT,
                 }
             )
 
@@ -389,9 +435,13 @@ def scan_entry_accounts(
             {
                 "可开仓": 0,
                 "已收盘突破": 1,
+                "熊市回调可买": 1,
                 "临近触发": 2,
                 "等待突破": 3,
-                "涨停暂不可买": 4,
+                "熊市等待回调": 3,
+                "熊市等待突破后回调": 4,
+                "熊市取消等待": 5,
+                "涨停暂不可买": 6,
             }.get(r["status"], 9),
             r.get("rank") or 999,
             r["account_label"],
@@ -403,12 +453,20 @@ def scan_entry_accounts(
 
 def print_entry_report(rows: list[dict], ml: dict) -> None:
     print("=" * 88)
-    print("  盘中开仓扫描（Top5 + 20日突破 / 首仓 60%）")
+    print("  盘中开仓扫描（Top5 + 20日突破 / 大盘切换建仓）")
     print("=" * 88)
     print(
         f"  ML 信号: {ml.get('signal_file', '—')}  "
         f"Top{LIVERMORE_TOP_N}: {', '.join(ml.get('top5_list') or [])}"
     )
+    if REGIME_ENTRY_ENABLED:
+        bull, note = is_hs300_bull()
+        print(f"  大盘: {note}")
+        if not bull:
+            print(
+                f"  熊市规则: 突破后等高点回撤≥{BEAR_PULLBACK_PCT:.0%}再买；"
+                f"≥{ENTRY_INVALIDATE_PCT:.0%}或破底板取消"
+            )
     print(
         f"  规则: 现价≥近{BREAKOUT_WINDOW}日收盘高点开仓 | "
         f"限价 [触发, 触发×{1 + INTRADAY_MAX_CHASE_PCT:.0%}] | 首仓 {PYRAMID_FRACTIONS[0]:.0%} 预算"
@@ -427,8 +485,12 @@ def print_entry_report(rows: list[dict], ml: dict) -> None:
     buckets: dict[str, list] = {
         "可开仓": [],
         "已收盘突破": [],
+        "熊市回调可买": [],
         "临近触发": [],
         "等待突破": [],
+        "熊市等待回调": [],
+        "熊市等待突破后回调": [],
+        "熊市取消等待": [],
         "涨停暂不可买": [],
     }
     for r in rows:
@@ -437,8 +499,12 @@ def print_entry_report(rows: list[dict], ml: dict) -> None:
     for title, key in (
         ("★ 可立即开仓（现价已触达）", "可开仓"),
         ("★ 已收盘突破（可按突破建仓）", "已收盘突破"),
+        ("★ 熊市回调可买", "熊市回调可买"),
         ("◆ 临近触发（距触发价 ≤2%）", "临近触发"),
         ("○ 等待突破", "等待突破"),
+        ("○ 熊市等待回调", "熊市等待回调"),
+        ("○ 熊市等待突破后回调", "熊市等待突破后回调"),
+        ("× 熊市取消等待", "熊市取消等待"),
         ("△ 涨停观望 / 暂不可买", "涨停暂不可买"),
     ):
         bucket = buckets.get(key) or []
@@ -453,10 +519,15 @@ def print_entry_report(rows: list[dict], ml: dict) -> None:
                 f"开仓≥{r['trigger']:.2f}  限价{r.get('limit_lo', r['trigger']):.2f}~{r['max_chase']:.2f}  "
                 f"Top5={rank_s}"
             )
+            if r.get("note_extra"):
+                line += f"  | {r['note_extra']}"
             if r["status"] == "涨停暂不可买":
                 line += "  → 涨停难成交，不建议追板"
-            elif r["status"] in ("可开仓", "已收盘突破", "临近触发") and r["tgt_shares"] >= MIN_LOT:
-                line += f"  → 建议约 {r['tgt_shares']} 股(60%)"
+            elif (
+                r["status"] in ("可开仓", "已收盘突破", "临近触发", "熊市回调可买")
+                and r["tgt_shares"] >= MIN_LOT
+            ):
+                line += f"  → 建议约 {r['tgt_shares']} 股"
             elif r["status"] == "等待突破":
                 line += f"  → 还差 {r['gap_pct']:.1f}%"
             print(line)

@@ -468,11 +468,23 @@ def print_report(r: dict) -> None:
     print()
     print("  规则摘要:")
     print(f"    建仓 = Top{LIVERMORE_TOP_N} + {BREAKOUT_WINDOW}日突破 | 加仓 = 涨{ADD_SPACING_PCT:.0%}（不要求Top5）")
-    print(
-        f"    止损 = -{STOP_LOSS_PCT:.0%} | "
-        f"早期区 +{EARLY_ZONE_ARM_PCT:.0%}~+{TRAIL_ACTIVATE_PCT:.0%} 吐回利润{EARLY_ZONE_GIVEBACK_PCT:.0%}清 | "
-        f"移动止盈 = +{TRAIL_ACTIVATE_PCT:.0%}后回撤{TRAIL_PULLBACK_PCT:.0%}减半/清"
+    from livermore_rules import early_zone_enabled, rules_summary
+
+    early_txt = (
+        f"早期区 +{EARLY_ZONE_ARM_PCT:.0%}~+{TRAIL_ACTIVATE_PCT:.0%} "
+        f"吐回利润{EARLY_ZONE_GIVEBACK_PCT:.0%}清"
+        if early_zone_enabled()
+        else "早期区=关"
     )
+    from livermore_rules import TRAIL_RESET_HIGH_ON_HALF
+
+    half_txt = "减半后高点重算" if TRAIL_RESET_HIGH_ON_HALF else "减半后同线清"
+    print(
+        f"    止损 = -{STOP_LOSS_PCT:.0%} | {early_txt} | "
+        f"移动止盈 = +{TRAIL_ACTIVATE_PCT:.0%}后回撤{TRAIL_PULLBACK_PCT:.0%}减半/清"
+        f"（{half_txt}）"
+    )
+    print(f"    （官方摘要: {rules_summary()}）")
     print()
     print("  提示: 默认用本地最新日线收盘；盘中请加 --price；收盘后 --update 再查")
     print("=" * 72)
