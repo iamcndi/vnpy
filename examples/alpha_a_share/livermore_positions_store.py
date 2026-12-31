@@ -246,10 +246,15 @@ def merge_broker_position(
     latest_price: float | None = None,
     last_buy: float | None = None,
     last_buy_date: str | None = None,
+    first_notional: float | None = None,
+    first_entry_price: float | None = None,
+    stop_loss_price: float | None = None,
 ) -> dict:
     """
     用券商截图字段合并持仓；high 只升不降（保留 predict_daily 建议或手动改过的更高值）。
     last_buy_date：最近一次买入交易日（YYYY-MM-DD）；未传入则保留原值。
+    first_notional / first_entry_price / stop_loss_price：影子模式(eq20_add50+6%止损)可选记录，
+    未传入时保留原值，历史缺失时不自动猜测。
     """
     old = existing or {}
     old_high = float(old.get("high", 0) or 0)
@@ -269,6 +274,15 @@ def merge_broker_position(
     buy_date = (last_buy_date or "").strip() or (old.get("last_buy_date") or "")
     if buy_date:
         out["last_buy_date"] = str(buy_date)
+    fn_val = first_notional if first_notional is not None else old.get("first_notional")
+    if fn_val is not None and float(fn_val) > 0:
+        out["first_notional"] = round(float(fn_val), 2)
+    fp_val = first_entry_price if first_entry_price is not None else old.get("first_entry_price")
+    if fp_val is not None and float(fp_val) > 0:
+        out["first_entry_price"] = round(float(fp_val), 4)
+    sl_val = stop_loss_price if stop_loss_price is not None else old.get("stop_loss_price")
+    if sl_val is not None and float(sl_val) > 0:
+        out["stop_loss_price"] = round(float(sl_val), 4)
     if int(shares) <= 0:
         return out
     return out

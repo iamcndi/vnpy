@@ -47,8 +47,18 @@ from backtest_1y_livermore import (
     pick_stats,
     round_lot,
     select_top_n,
+    select_top_n_ordered,
     setup_contracts,
     update_cost_and_high,
+)
+from backtest_sizing import (
+    DEFAULT_SIZING_MODE,
+    FIXED10K_MAX_NOTIONAL,
+    FIXED10K_TARGET_NOTIONAL,
+    VALID_SIZING_MODES,
+    summarize_exposure,
+    summarize_round_trips,
+    zero_trade_stats,
 )
 from datafeed import data_end_date, download_daily_data
 from livermore_rules import (
@@ -112,6 +122,7 @@ class LivermorePullbackEntryStrategy(LivermoreStrategy):
         return max(prior) if prior else None
 
     def on_bars(self, bars: dict[str, BarData]) -> None:
+        self._record_daily_exposure(bars)
         for vt_symbol, bar in bars.items():
             if bar.close_price > 0:
                 self.close_history[vt_symbol].append(bar.close_price)
@@ -121,217 +132,111 @@ class LivermorePullbackEntryStrategy(LivermoreStrategy):
                     ]
 
         signal = self.get_signal()
-        candidates, _ = select_top_n(signal)
+        ordered_candidates, _ = select_top_n_ordered(signal)
+        candidate_set = set(ordered_candidates)
 
         n_held = sum(1 for vt in bars if self.get_pos(vt) > 0)
         slots_left = MAX_HOLDINGS - n_held
-        cash_usable = self.get_cash_available() * 0.99
-        open_budget = (cash_usable / slots_left) if slots_left > 0 else 0.0
-        add_budget = cash_usable * ADD_NOTIONAL_FRAC if ADD_NOTIONAL_FRAC > 0 else 0.0
+        remaining_cash = max(0.0, float(self.get_cash_available()))
+        cash_usable = remaining_cash * 0.99
+        open_budget_legacy = (cash_usable / slots_left) if slots_left > 0 else 0.0
+        add_budget_legacy = (
+            cash_usable * ADD_NOTIONAL_FRAC if ADD_NOTIONAL_FRAC > 0 else 0.0
+        )
 
         targets: dict[str, int] = {vt: 0 for vt in bars}
         reasons: dict[str, str] = {}
-        n_opening = 0
 
         for vt_symbol, bar in bars.items():
-            pos = self.get_pos(vt_symbol)
-            price = bar.close_price
-            if price <= 0:
+            if bar.close_price <= 0:
                 continue
-
-            # —— 空仓：突破武装 / 回调建仓 ——
-            if pos <= 0:
+            if self.get_pos(vt_symbol) > 0:
+                self._clear_pending(vt_symbol)
+            else:
                 self._reset_symbol(vt_symbol)
-
-                if vt_symbol not in candidates:
+                if vt_symbol not in candidate_set:
                     self._clear_pending(vt_symbol, count_cancel=True)
-                    continue
 
-                pending = self.pending_entry.get(vt_symbol)
-                is_bo = self._is_breakout(vt_symbol, price)
+        # 1) 先处理持仓（止损/止盈/加仓），加仓占用现金优先扣减
+        remaining_cash = self._manage_held_positions(
+            bars,
+            targets,
+            reasons,
+            remaining_cash,
+            add_budget_legacy,
+        )
 
-                # 现行：突破即买
-                if self.entry_pullback_pct <= 1e-12:
-                    self._clear_pending(vt_symbol)
-                    if is_bo and n_opening < slots_left:
-                        sh = buy_shares_for_notional(open_budget, price)
-                        if sh >= MIN_LOT:
-                            self.pyramid_stage[vt_symbol] = 1
-                            targets[vt_symbol] = sh
-                            reasons[vt_symbol] = (
-                                f"ML Top{TOP_N}+{self.breakout_window}日突破即买"
-                            )
-                            n_opening += 1
-                    continue
+        # 2) 空仓：按信号排序处理突破武装 / 回调建仓，扣减占用现金
+        equity = float(self.get_portfolio_value())
+        n_opening = 0
+        for vt_symbol in ordered_candidates:
+            bar = bars.get(vt_symbol)
+            if not bar or bar.close_price <= 0 or self.get_pos(vt_symbol) > 0:
+                continue
+            price = bar.close_price
+            pending = self.pending_entry.get(vt_symbol)
+            is_bo = self._is_breakout(vt_symbol, price)
 
-                # 新突破 → 武装等待（刷新峰值/底板）
-                if is_bo:
-                    floor = self._prior_n_high(vt_symbol)
-                    if floor is None:
-                        floor = price
-                    peak = max(float(bar.high_price or price), price)
-                    self.pending_entry[vt_symbol] = {"peak": peak, "floor": float(floor)}
-                    pending = self.pending_entry[vt_symbol]
-
-                if not pending:
-                    continue
-
-                peak = max(float(pending["peak"]), float(bar.high_price or price), price)
-                pending["peak"] = peak
-                floor = float(pending["floor"])
-                dd = (peak - price) / peak if peak > 0 else 0.0
-
-                # 失效
-                if price < floor - 1e-12 or dd >= self.entry_invalidate_pct:
-                    self._clear_pending(vt_symbol, count_cancel=True)
-                    continue
-
-                # 回调到位 → 建仓
-                if dd >= self.entry_pullback_pct and n_opening < slots_left:
-                    sh = buy_shares_for_notional(open_budget, price)
+            # 现行：突破即买
+            if self.entry_pullback_pct <= 1e-12:
+                self._clear_pending(vt_symbol)
+                if is_bo and n_opening < slots_left:
+                    sh, remaining_cash = self._try_plan_entry(
+                        vt_symbol,
+                        price,
+                        remaining_cash,
+                        open_budget_legacy,
+                        equity=equity,
+                    )
                     if sh >= MIN_LOT:
                         self.pyramid_stage[vt_symbol] = 1
                         targets[vt_symbol] = sh
                         reasons[vt_symbol] = (
-                            f"突破后自高点回撤{dd:.1%}≥{self.entry_pullback_pct:.0%}建仓"
+                            f"ML Top{TOP_N}+{self.breakout_window}日突破即买"
                         )
-                        self.pullback_entry_count += 1
                         n_opening += 1
-                        self._clear_pending(vt_symbol)
                 continue
 
-            # —— 以下持仓管仓：与官方 LivermoreStrategy 一致 ——
-            self._clear_pending(vt_symbol)
+            # 新突破 → 武装等待（刷新峰值/底板）
+            if is_bo:
+                floor = self._prior_n_high(vt_symbol)
+                if floor is None:
+                    floor = price
+                peak = max(float(bar.high_price or price), price)
+                self.pending_entry[vt_symbol] = {"peak": peak, "floor": float(floor)}
+                pending = self.pending_entry[vt_symbol]
 
-            cost = self.cost_basis.get(vt_symbol, 0.0)
-            if cost <= 0:
-                targets[vt_symbol] = round_lot(pos)
+            if not pending:
                 continue
 
-            peak = max(self.high_price.get(vt_symbol, bar.high_price), bar.high_price)
-            self.high_price[vt_symbol] = peak
+            peak = max(float(pending["peak"]), float(bar.high_price or price), price)
+            pending["peak"] = peak
+            floor = float(pending["floor"])
+            dd = (peak - price) / peak if peak > 0 else 0.0
 
-            pnl = (price - cost) / cost
-            if pnl <= -self.stop_loss_pct:
-                targets[vt_symbol] = 0
-                reasons[vt_symbol] = f"止损{self.stop_loss_pct:.0%}清仓"
-                self.stop_count += 1
+            # 失效
+            if price < floor - 1e-12 or dd >= self.entry_invalidate_pct:
+                self._clear_pending(vt_symbol, count_cancel=True)
                 continue
 
-            peak_pnl = (peak - cost) / cost
-            in_early_zone = (
-                self.profit_lock_arm_pct <= peak_pnl < self.trail_activate_pct
-            )
-
-            if in_early_zone and peak > cost:
-                if self.early_zone_giveback_pct > 0:
-                    if (peak - price) >= (peak - cost) * self.early_zone_giveback_pct:
-                        targets[vt_symbol] = 0
-                        reasons[vt_symbol] = (
-                            f"早期区吐回峰值利润{self.early_zone_giveback_pct:.0%}清仓"
-                        )
-                        self.early_zone_exit_count += 1
-                        continue
-                elif self.early_zone_pullback_pct > 0 and peak > 0:
-                    pullback = (peak - price) / peak
-                    if pullback >= self.early_zone_pullback_pct:
-                        targets[vt_symbol] = 0
-                        reasons[vt_symbol] = (
-                            f"早期区从高点回撤{self.early_zone_pullback_pct:.0%}清仓"
-                        )
-                        self.early_zone_exit_count += 1
-                        continue
-
-            if (
-                self.profit_lock_arm_pct > 0
-                and self.profit_lock_exit_pct > 0
-                and self.early_zone_pullback_pct <= 0
-                and self.early_zone_giveback_pct <= 0
-            ):
-                if peak_pnl >= self.profit_lock_arm_pct:
-                    self.profit_lock_armed[vt_symbol] = True
-                if self.profit_lock_armed.get(vt_symbol) and pnl <= self.profit_lock_exit_pct:
-                    targets[vt_symbol] = 0
+            # 回调到位 → 建仓
+            if dd >= self.entry_pullback_pct and n_opening < slots_left:
+                sh, remaining_cash = self._try_plan_entry(
+                    vt_symbol,
+                    price,
+                    remaining_cash,
+                    open_budget_legacy,
+                    equity=equity,
+                )
+                if sh >= MIN_LOT:
+                    self.pyramid_stage[vt_symbol] = 1
+                    targets[vt_symbol] = sh
                     reasons[vt_symbol] = (
-                        f"盈利锁利回落至{self.profit_lock_exit_pct:.0%}清仓"
+                        f"突破后自高点回撤{dd:.1%}≥{self.entry_pullback_pct:.0%}建仓"
                     )
-                    self.profit_lock_count += 1
-                    continue
-
-            if peak_pnl >= self.trail_activate_pct:
-                self.trail_armed[vt_symbol] = True
-
-            if self.trail_armed.get(vt_symbol) and peak > cost:
-                if self.trail_giveback_pct > 0:
-                    hit = (peak - price) >= (peak - cost) * self.trail_giveback_pct
-                    trail_desc = f"移动止盈吐回峰值利润{self.trail_giveback_pct:.0%}"
-                else:
-                    hit = peak > 0 and (peak - price) / peak >= self.trail_pullback_pct
-                    trail_desc = (
-                        f"移动止盈激活{self.trail_activate_pct:.0%}"
-                        f"后回撤{self.trail_pullback_pct:.0%}"
-                    )
-                if hit:
-                    if self.restart_cycle_on_half:
-                        half = round_lot(pos // 2)
-                        targets[vt_symbol] = half
-                        self.half_count += 1
-                        if half <= 0:
-                            reasons[vt_symbol] = f"{trail_desc}清仓"
-                            self.trail_clear_count += 1
-                        else:
-                            self.halved[vt_symbol] = False
-                            self.high_price[vt_symbol] = price
-                            self.last_buy_price[vt_symbol] = price
-                            self.pyramid_stage[vt_symbol] = 1
-                            reasons[vt_symbol] = f"{trail_desc}减半并开新周期"
-                        continue
-
-                    if not self.halved.get(vt_symbol, False):
-                        half = round_lot(pos // 2)
-                        targets[vt_symbol] = half
-                        self.halved[vt_symbol] = True
-                        self.half_count += 1
-                        if half <= 0:
-                            reasons[vt_symbol] = f"{trail_desc}清仓"
-                            self.trail_clear_count += 1
-                        else:
-                            note = f"{trail_desc}减半"
-                            if self.trail_reset_high_on_half:
-                                self.high_price[vt_symbol] = price
-                                note += "并重算高点"
-                            if self.reset_add_anchor_on_half:
-                                self.last_buy_price[vt_symbol] = price
-                                self.pyramid_stage[vt_symbol] = 1
-                                note += "并重置加仓锚点"
-                            reasons[vt_symbol] = note
-                    else:
-                        targets[vt_symbol] = 0
-                        reasons[vt_symbol] = f"{trail_desc}减半后再清仓"
-                        self.trail_clear_count += 1
-                    continue
-
-            stage = self.pyramid_stage.get(vt_symbol, 1)
-            halved = self.halved.get(vt_symbol, False)
-            can_add = (
-                (not halved)
-                or self.allow_add_after_half
-                or self.reset_add_anchor_on_half
-            )
-            if ADD_NOTIONAL_FRAC > 0 and can_add and stage < MAX_PYRAMID_STAGE:
-                last_buy = self.last_buy_price.get(vt_symbol, cost)
-                if last_buy > 0 and price >= last_buy * (1.0 + self.add_spacing_pct):
-                    add_sh = buy_shares_for_notional(add_budget, price)
-                    if add_sh >= MIN_LOT:
-                        self.pyramid_stage[vt_symbol] = MAX_PYRAMID_STAGE
-                        targets[vt_symbol] = round_lot(pos) + add_sh
-                        tag = "（减半后再加）" if halved else ""
-                        reasons[vt_symbol] = (
-                            f"相对上次买入涨满{self.add_spacing_pct:.0%}加仓{tag}"
-                        )
-                        continue
-
-            targets[vt_symbol] = round_lot(pos)
+                    self.pullback_entry_count += 1
+                    n_opening += 1
+                    self._clear_pending(vt_symbol)
 
         self._bar_reason = reasons
         for vt_symbol, bar in bars.items():
@@ -345,9 +250,8 @@ class LivermorePullbackEntryStrategy(LivermoreStrategy):
             old_pos = self.get_pos(vt_symbol) - trade.volume
             if old_pos <= 0:
                 self.entry_count += 1
-                self.pyramid_stage[vt_symbol] = max(
-                    self.pyramid_stage.get(vt_symbol, 1), 1
-                )
+                self.first_notional[vt_symbol] = float(trade.price) * float(trade.volume)
+                self.pyramid_stage[vt_symbol] = 1
                 self.trail_armed[vt_symbol] = False
                 self.halved[vt_symbol] = False
                 self.profit_lock_armed[vt_symbol] = False
@@ -358,8 +262,18 @@ class LivermorePullbackEntryStrategy(LivermoreStrategy):
                         reason = f"突破后回调{self.entry_pullback_pct:.0%}建仓"
             else:
                 self.add_count += 1
+                self.pyramid_stage[vt_symbol] = MAX_PYRAMID_STAGE
                 if not reason:
                     reason = f"相对上次买入涨满{self.add_spacing_pct:.0%}加仓"
+        elif trade.direction == Direction.SHORT:
+            if not reason:
+                reason = "策略卖出"
+            if self.get_pos(vt_symbol) <= 0:
+                trig = self.pending_exit_trigger.pop(vt_symbol, None)
+                if trig and trade.tradeid:
+                    self.exit_trigger_by_tradeid[str(trade.tradeid)] = trig
+                    if getattr(trade, "vt_tradeid", None):
+                        self.exit_trigger_by_tradeid[str(trade.vt_tradeid)] = trig
         elif not reason:
             reason = "策略卖出"
         if trade.tradeid:
@@ -377,14 +291,16 @@ def run_one(
     *,
     start: str,
     end: str,
+    capital: float = INITIAL_CAPITAL,
 ):
+    cap = float(capital)
     engine = BacktestingEngine(lab)
     engine.set_parameters(
         vt_symbols=vt_symbols,
         interval=Interval.DAILY,
         start=datetime.strptime(start, "%Y-%m-%d"),
         end=datetime.strptime(end, "%Y-%m-%d"),
-        capital=INITIAL_CAPITAL,
+        capital=cap,
         risk_free=0.0,
         annual_days=ANNUAL_TRADING_DAYS,
     )
@@ -392,10 +308,13 @@ def run_one(
     engine.load_data()
     engine.run_backtesting()
     engine.calculate_result()
-    try:
-        stats = engine.calculate_statistics()
-    except AttributeError:
-        stats = {}
+    if not engine.trades:
+        stats = zero_trade_stats(cap)
+    else:
+        try:
+            stats = engine.calculate_statistics()
+        except AttributeError:
+            stats = zero_trade_stats(cap)
     return stats, engine
 
 
@@ -453,8 +372,32 @@ def main() -> None:
     )
     ap.add_argument("--start", default=BACKTEST_START)
     ap.add_argument("--end", default=BACKTEST_END)
+    ap.add_argument(
+        "--sizing-mode",
+        choices=list(VALID_SIZING_MODES),
+        default=DEFAULT_SIZING_MODE,
+        help="仓位规则：fixed10k（默认）或 legacy",
+    )
+    ap.add_argument(
+        "--capital",
+        type=float,
+        default=INITIAL_CAPITAL,
+        help=f"初始资金（默认 {INITIAL_CAPITAL:,}）",
+    )
+    ap.add_argument(
+        "--skip-download",
+        action="store_true",
+        help="跳过联网下载，直接使用本地日线数据",
+    )
+    ap.add_argument(
+        "--output",
+        default=None,
+        help="结果 JSON 路径（默认写入带 sizing_mode 的新文件，不覆盖旧结果）",
+    )
     args = ap.parse_args()
 
+    cap = float(args.capital)
+    sizing_mode = args.sizing_mode
     bt_start = args.start
     bt_end = args.end
     train_end = (
@@ -462,7 +405,7 @@ def main() -> None:
     ).strftime("%Y-%m-%d")
 
     print("=" * 78)
-    print("  突破后回调建仓 vs 突破即买（近两年）")
+    print(f"  突破后回调建仓 vs 突破即买（sizing_mode={sizing_mode} / 资金={cap:,.0f}）")
     print(f"  回测: {bt_start} ~ {bt_end}")
     print(f"  训练: {TRAIN_START} ~ {train_end}")
     print(f"  官方管仓: {rules_summary()}")
@@ -470,7 +413,7 @@ def main() -> None:
         f"  回调网格 p={', '.join(f'{x:.0%}' for x in PULLBACK_GRID)}  "
         f"失效={INVALIDATE_PCT:.0%}"
     )
-    print(f"  资金={INITIAL_CAPITAL:,}  TopN={TOP_N}  单次买入≥{BUY_NOTIONAL_MIN:,}")
+    print(f"  资金={cap:,.0f}  TopN={TOP_N}  单次买入≥{BUY_NOTIONAL_MIN:,}")
     print("=" * 78)
 
     lab = AlphaLab(ALPHA_LAB_PATH)
@@ -482,7 +425,10 @@ def main() -> None:
     )
 
     print("\n[1/3] 日线 …")
-    download_daily_data(lab, STOCK_LIST, TRAIN_START)
+    if args.skip_download:
+        print("  跳过下载")
+    else:
+        download_daily_data(lab, STOCK_LIST, TRAIN_START)
 
     print("\n[2/3] 信号 …")
     signal_df, source_label = build_signal(
@@ -506,21 +452,36 @@ def main() -> None:
         setting["entry_pullback_pct"] = p
         setting["entry_invalidate_pct"] = INVALIDATE_PCT
         setting["add_spacing_pct"] = ADD_SPACING_PCT
+        setting["sizing_mode"] = sizing_mode
         stats, engine = run_one(
-            lab, vt_symbols, signal_df, setting, start=bt_start, end=bt_end
+            lab,
+            vt_symbols,
+            signal_df,
+            setting,
+            start=bt_start,
+            end=bt_end,
+            capital=cap,
         )
         st = engine.strategy
         row = {
             "pullback_pct": p,
+            "sizing_mode": sizing_mode,
+            "capital": cap,
             "label": label,
             **pick_stats(stats),
             "entry_count": getattr(st, "entry_count", 0),
             "pullback_entry_count": getattr(st, "pullback_entry_count", 0),
             "pending_cancel_count": getattr(st, "pending_cancel_count", 0),
             "add_count": getattr(st, "add_count", 0),
+            "add_skip_insufficient_cash_count": getattr(st, "add_skip_insufficient_cash_count", 0),
+            "add_skip_max_notional_count": getattr(st, "add_skip_max_notional_count", 0),
+            "entry_skip_insufficient_cash_count": getattr(st, "entry_skip_insufficient_cash_count", 0),
+            "entry_skip_max_notional_count": getattr(st, "entry_skip_max_notional_count", 0),
             "half_count": getattr(st, "half_count", 0),
             "stop_count": getattr(st, "stop_count", 0),
             "trail_clear_count": getattr(st, "trail_clear_count", 0),
+            **summarize_exposure(st),
+            **summarize_round_trips(engine),
         }
         if p <= 1e-12:
             base_stats = row
@@ -538,6 +499,7 @@ def main() -> None:
         print(
             f"      年化={row['annual_return']:.2f}%  夏普={row['sharpe_ratio']:.2f}  "
             f"回撤={row['max_ddpercent']:.2f}%  建仓={row['entry_count']}  "
+            f"加仓={row['add_count']}  加跳过={row['add_skip_insufficient_cash_count']}  "
             f"回调建仓={row['pullback_entry_count']}  取消等待={row['pending_cancel_count']}"
         )
 
@@ -575,14 +537,21 @@ def main() -> None:
         "train_start": TRAIN_START,
         "train_end": train_end,
         "signal_source": source_label,
+        "sizing_mode": sizing_mode,
+        "capital": cap,
+        "fixed_target_notional": FIXED10K_TARGET_NOTIONAL,
+        "fixed_max_notional": FIXED10K_MAX_NOTIONAL,
         "invalidate_pct": INVALIDATE_PCT,
         "pullback_grid": PULLBACK_GRID,
         "rules": rules_summary(),
         "rows": rows,
     }
-    with open(RESULT_PATH, "w", encoding="utf-8") as f:
+    out_path = args.output or os.path.join(
+        ALPHA_LAB_PATH, f"breakout_pullback_{sizing_mode}_result.json"
+    )
+    with open(out_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2, default=str)
-    print(f"\n结果已写入 {RESULT_PATH}")
+    print(f"\n结果已写入 {out_path}")
 
 
 if __name__ == "__main__":

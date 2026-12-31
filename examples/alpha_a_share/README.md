@@ -235,23 +235,44 @@ Python 解释器统一用：
 | `cost` | 加权成本 |
 | `high` | 持仓以来最高价（只升不降；`predict_daily` 或手动改高后，截图更新不会覆盖更低） |
 | `last_buy` | 上次买入价（加仓判断） |
-| `stage` | 金字塔档位：1=首仓 60%，2=加满 |
+| `last_buy_date` | 最近买入日期 `YYYY-MM-DD`（用于 T+1 不可卖提示） |
+| `first_entry_price` | 首仓成交价（影子模式加仓触发基准，可选） |
+| `first_notional` | 首仓实际成交金额（影子模式按其 50% 计算加仓，可选；缺失不猜测） |
+| `stop_loss_price` | 当前加权成本对应止损参考价（可选） |
+| `stage` | 金字塔档位：1=仅首仓，2=已加仓一次 |
 | `halved` | 是否已移动止盈减半 |
 
 ---
 
-## 六、利弗莫尔参数（与回测 / 每日预测一致）
+## 六、利弗莫尔参数（旧规则 vs 影子模式新规则 `eq20_add50 + 6%止损`）
 
-| 参数 | 值 |
-|------|-----|
-| 候选池 | ML Top **5** |
-| 突破窗口 N | **20** 日 |
-| 加仓间距 X | **10%**（回测最优） |
-| 金字塔 | **60% / 40%**（两档，整手 100 股） |
-| 止损 | **7%** |
-| 早期盈利区 | 峰值浮盈 **+3%~+15%**，从高点回撤 **8%** → 清仓 |
-| 移动止盈 | 先涨 **15%**，回撤 **8%** → 减半再清 |
-| 掉出 Top5 | **不强制卖** |
+实盘建议脚本（`predict_daily.py`、`check_trend.py`、`intraday_add.py`）支持 `--rule-mode shadow|legacy|eq20_add50`，默认 `shadow`（同时输出旧规则与新规则建议，方便双轨对照）。**仅给建议，不自动下单，不接触券商账号密码。**
+
+| 参数 | 旧规则（`legacy`） | 新规则影子模式（`eq20_add50`） |
+|------|--------------------|---------------------------------|
+| 候选池 / 持仓上限 | ML Top **5** / 最多 **5** 只 | 同左 |
+| 突破窗口 N | **20** 日 | 同左 |
+| 大盘切换 | 沪深300 牛突破即买 / 熊回调 **3%** / 失效 **15%** | 同左 |
+| 首仓目标 | 回测：现金÷空槽；旧日频：`equity/5` | **该账户总权益 × 20%**（整手上限 **1.2×**，一手超上限跳过） |
+| 加仓规则 | 涨 **10%** 后按现金 **25%**（≥1 万门槛，不要求 Top5） | 相对首仓成交价涨 **10%** 只加 **1** 次，目标 = **首仓实际成交金额 × 50%**（整手上限 **1.2×**）；不预留现金，不足保持 `stage=1` 可重试 |
+| 缺失 `first_notional` | — | 不猜测，提示「缺首仓金额，需人工确认」并附保守估算参考 |
+| 止损 | **7%**（名义） | **6%**（加权成本×0.94，**盘中条件单触发，名义止损非保证**，最多接受亏 10%；需注意 T+1 当日买入不可卖及一字跌停不可成交） |
+| 早期盈利区 | 当前官方：**关** | 当前官方：**关** |
+| 移动止盈 | 先涨 **15%**，回撤 **8%** → 减半（高点重算）再清 | 同左 |
+| 掉出 Top5 | **不强制卖** | 同左 |
+
+> 提示：影子模式不保证收益，也不保证单笔亏损不超过 10%。持仓 JSON 可选增加 `first_notional`、`first_entry_price`、`stop_loss_price`、`last_buy_date` 字段；存量持仓不会因为仓位超过新规则而自动建议卖出。
+
+```bash
+# 双轨影子预览（不写回持仓与信号文件）
+.venv/bin/python examples/alpha_a_share/predict_daily.py --account 中信6700 --skip-download --dry-run --rule-mode shadow
+.venv/bin/python examples/alpha_a_share/intraday_add.py --account 中信6700 --rule-mode shadow
+.venv/bin/python examples/alpha_a_share/check_trend.py 000538 --account 中信6700 --rule-mode shadow
+
+# 切换为仅旧规则或仅新规则
+.venv/bin/python examples/alpha_a_share/intraday_add.py --account 中信8149 --rule-mode legacy
+.venv/bin/python examples/alpha_a_share/intraday_add.py --account 中信8149 --rule-mode eq20_add50
+```
 
 ---
 

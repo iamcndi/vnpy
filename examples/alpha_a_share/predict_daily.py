@@ -53,20 +53,37 @@ from livermore_rules import (
     ADD_SPACING_PCT,
     BEAR_PULLBACK_PCT,
     BREAKOUT_WINDOW,
+    DEFAULT_LIVE_RULE_MODE,
     EARLY_ZONE_ARM_PCT,
     EARLY_ZONE_GIVEBACK_PCT,
     ENTRY_INVALIDATE_PCT,
+    LIVE_RULE_MODE_EQ20_ADD50,
+    LIVE_RULE_MODE_LEGACY,
+    LIVE_RULE_MODE_SHADOW,
     LIVERMORE_TOP_N,
+    MAX_HOLDINGS,
     MAX_PYRAMID_STAGE,
     MIN_LOT,
     PYRAMID_FRACTIONS,
     REGIME_ENTRY_ENABLED,
+    SHADOW_ADD_FIRST_FRAC,
+    SHADOW_ENTRY_EQUITY_FRAC,
+    SHADOW_INTRADAY_STOP_SLIP_PCT,
+    SHADOW_NOTIONAL_MAX_MULT,
+    SHADOW_STOP_LOSS_PCT,
     STOP_LOSS_PCT,
     TRAIL_ACTIVATE_PCT,
     TRAIL_PULLBACK_PCT,
     TRAIL_RESET_HIGH_ON_HALF,
+    VALID_LIVE_RULE_MODES,
+    classify_existing_position_sizing,
     early_zone_enabled,
+    evaluate_shadow_held_action,
+    format_intraday_stop_advice,
+    plan_shadow_add,
+    plan_shadow_entry,
     rules_summary,
+    shadow_rules_summary,
 )
 from market_regime import is_hs300_bull
 
@@ -542,6 +559,179 @@ def _account_label(account: str | None) -> str:
     return account or "默认"
 
 
+def _print_shadow_livermore_for_account(
+    *,
+    account: str | None,
+    book: dict,
+    held: dict[str, dict],
+    latest_date: datetime,
+    is_bull: bool,
+    regime_note: str,
+    entry_rows: list[dict],
+    wait_rows: list[dict],
+    limit_up_rows: list[dict],
+    watch_only: list[dict],
+    candidate_set: set[str],
+    price_cache: dict[str, tuple[float | None, float | None]],
+) -> None:
+    """影子模式新规则建议（eq20_add50 + 6%名义止损）：单账户独立计算，仅给建议不自动下单。"""
+    acct = _account_label(account)
+    today_str = latest_date.strftime("%Y-%m-%d")
+    start_cash = float(book.get("cash", 0) or 0)
+    remaining_cash = start_cash
+    slots_left = max(0, MAX_HOLDINGS - len(held))
+
+    equity = start_cash
+    for vt, pos in held.items():
+        px, _ = price_cache.get(vt, (None, None))
+        if px is None or px <= 0:
+            px = float(pos.get("cost", 0) or 0)
+        equity += int(pos.get("shares", 0) or 0) * px
+
+    first_target = equity * SHADOW_ENTRY_EQUITY_FRAC
+    first_cap = first_target * SHADOW_NOTIONAL_MAX_MULT
+    add_ref = first_target * SHADOW_ADD_FIRST_FRAC
+
+    print(f"\n  ╔═ [新规则影子模式 eq20_add50+6%止损] — 账户: {acct}")
+    print(f"  ║ 规则: {shadow_rules_summary()}")
+    print(f"  ║ 大盘: {regime_note}")
+    print(
+        f"  ║ 账户权益≈¥{equity:,.0f} | 可用现金=¥{start_cash:,.2f} | 持仓={len(held)}/{MAX_HOLDINGS} "
+        f"| 剩余名额={slots_left} | 首仓目标≈¥{first_target:,.0f}(上限¥{first_cap:,.0f}) | 标准加仓参考≈¥{add_ref:,.0f}"
+    )
+
+    planned_cash_used = 0.0
+    print(f"  ║ —— 存量持仓新口径评估 ({len(held)} 只，不因超配自动建议卖出) ——")
+    if held:
+        for vt, pos in held.items():
+            close, bar_high = price_cache.get(vt, (None, None))
+            if close is None or close <= 0:
+                print(f"  ║   跳过 {vt} ({_stock_name(vt)}) 无最新行情")
+                continue
+            shares = int(pos.get("shares", 0) or 0)
+            cost = float(pos.get("cost", 0) or 0)
+            stage = int(pos.get("stage", 1) or 1)
+            action, note, _ = evaluate_shadow_held_action(
+                pos, close, bar_high, vt in candidate_set
+            )
+            sz_label, sz_note = classify_existing_position_sizing(pos, close, equity)
+            stop_line = format_intraday_stop_advice(
+                cost,
+                stop_loss_pct=SHADOW_STOP_LOSS_PCT,
+                slip_pct=SHADOW_INTRADAY_STOP_SLIP_PCT,
+                last_buy_date=str(pos.get("last_buy_date") or ""),
+                today_str=today_str,
+            )
+            add_plan = plan_shadow_add(
+                pos=pos,
+                equity=equity,
+                remaining_cash=remaining_cash,
+                price=close,
+                consume_cash=True,
+            )
+            if add_plan["triggered"] and not add_plan["skipped"] and not add_plan["missing_first_notional"]:
+                planned_cash_used += add_plan["est_cash"]
+                remaining_cash = add_plan["new_remaining_cash"]
+
+            print(
+                f"  ║   {action}  {vt} ({_stock_name(vt)})  {shares}股 stage={stage} 成本={cost:.2f} 现价={close:.2f}  | {note}"
+            )
+            print(f"  ║       └ [{sz_label}] {sz_note}")
+            print(f"  ║       └ 止损提示: {stop_line}")
+            if add_plan["missing_first_notional"]:
+                ce = add_plan["conservative_estimates"]
+                trig_s = f"≥{add_plan['add_trigger_price']:.2f}" if add_plan["add_trigger_price"] > 0 else "n/a"
+                print(
+                    f"  ║       └ 加仓状态: {add_plan['status']}（触发价{trig_s}）；"
+                    f"保守估算参考: 权益10%=¥{ce['equity_10pct']:,.0f} / "
+                    f"min(成本市值,标准首仓)×50%=¥{ce['cost_cap_50pct']:,.0f}"
+                )
+            elif not add_plan["eligible"]:
+                print(f"  ║       └ 加仓状态: {add_plan['status']}（{add_plan['skip_reason']}）")
+            elif add_plan["triggered"] and not add_plan["skipped"]:
+                print(
+                    f"  ║       └ 加仓计划: 触发≥{add_plan['add_trigger_price']:.2f} | "
+                    f"目标¥{add_plan['target_notional']:,.0f} | 建议加{add_plan['shares']}股 | "
+                    f"预计占现¥{add_plan['est_cash']:,.0f} | 加后均价≈{add_plan['projected_cost']:.2f} "
+                    f"新止损≈{add_plan['projected_stop_price']:.2f}"
+                )
+            else:
+                reason_s = f"（{add_plan['skip_reason']}）" if add_plan["skip_reason"] else ""
+                print(
+                    f"  ║       └ 加仓状态: {add_plan['status']} | 触发≥{add_plan['add_trigger_price']:.2f} "
+                    f"| 目标¥{add_plan['target_notional']:,.0f} | 参考{add_plan['shares']}股{reason_s}"
+                )
+    else:
+        print("  ║   （无持仓）")
+
+    print(f"  ║ —— 新建仓建议 ({len(entry_rows)} 只，按同日扣减现金与空槽) ——")
+    if entry_rows:
+        for row in entry_rows:
+            vt = row["vt_symbol"]
+            px = row.get("close")
+            if not px or px <= 0:
+                print(f"  ║   跳过 {vt} 无有效价格")
+                continue
+            plan = plan_shadow_entry(
+                equity=equity,
+                remaining_cash=remaining_cash,
+                price=px,
+                slots_left=slots_left,
+                consume_cash=True,
+            )
+            if not plan["skipped"]:
+                planned_cash_used += plan["est_cash"]
+                remaining_cash = plan["new_remaining_cash"]
+                slots_left -= 1
+                print(
+                    f"  ║   建仓  {vt} ({_stock_name(vt)})  触发/收盘={px:.2f} | "
+                    f"目标¥{plan['target_notional']:,.0f} | 建议{plan['shares']}股(≈¥{plan['est_notional']:,.0f}) | "
+                    f"占现¥{plan['est_cash']:,.0f} | 6%止损={plan['stop_price']:.2f} | "
+                    f"加仓触发={plan['add_trigger_price']:.2f}(预计¥{plan['est_add_target']:,.0f}) | "
+                    f"剩余现金≈¥{remaining_cash:,.0f}"
+                )
+            else:
+                print(
+                    f"  ║   跳过  {vt} ({_stock_name(vt)})  触发/收盘={px:.2f} | "
+                    f"目标¥{plan['target_notional']:,.0f} | [{plan['status']}] {plan['skip_reason']}"
+                )
+    else:
+        print("  ║   （今日无新建仓建议）")
+
+    ref_rows = list(wait_rows) + list(limit_up_rows) + list(watch_only)
+    if ref_rows:
+        print(f"  ║ —— 等待 / 观望 / 涨停候选参考 ({len(ref_rows)} 只，不预扣现金) ——")
+        for row in ref_rows:
+            vt = row["vt_symbol"]
+            trig = row.get("buy_line") or row.get("entry_trigger") or row.get("close")
+            if not trig or trig <= 0:
+                continue
+            plan = plan_shadow_entry(
+                equity=equity,
+                remaining_cash=remaining_cash,
+                price=float(trig),
+                slots_left=max(slots_left, 1),
+                consume_cash=False,
+            )
+            tag = row.get("entry_tag") or "观望参考"
+            if plan["shares"] > 0:
+                sz_txt = (
+                    f"参考{plan['shares']}股 占现≈¥{plan['est_cash']:,.0f} "
+                    f"止损={plan['stop_price']:.2f} 加仓触发={plan['add_trigger_price']:.2f}(≈¥{plan['est_add_target']:,.0f})"
+                )
+            else:
+                sz_txt = f"[{plan['status']}] {plan['skip_reason']}"
+            print(
+                f"  ║   参考  {vt} ({_stock_name(vt)}) [{tag}]  触发参考={float(trig):.2f} | "
+                f"目标¥{plan['target_notional']:,.0f} | {sz_txt}"
+            )
+
+    print(
+        f"  ║ 现金台账: 期初¥{start_cash:,.2f} - 计划占用¥{planned_cash_used:,.2f} = 预计剩余¥{remaining_cash:,.2f}"
+    )
+    print("  ╚═ 风险提示: 仅建议，不自动下单；不接触券商账号密码；6%为名义止损，不保证收益或单笔亏损≤10%")
+
+
 def _print_livermore_for_account(
     *,
     account: str | None,
@@ -551,8 +741,10 @@ def _print_livermore_for_account(
     top_candidates: pl.DataFrame,
     candidate_set: set[str],
     price_cache: dict[str, tuple[float | None, float | None]],
+    rule_mode: str = DEFAULT_LIVE_RULE_MODE,
+    dry_run: bool = False,
 ) -> None:
-    """单账户利弗莫尔建仓 / 管仓输出。"""
+    """单账户利弗莫尔建仓 / 管仓输出（默认 shadow 同时输出旧规则与新规则建议）。"""
     positions_path, history_path = resolve_paths(account)
     held: dict[str, dict] = {
         vt: dict(p)
@@ -726,7 +918,7 @@ def _print_livermore_for_account(
             pending.pop(vt, None)
             pending_dirty = True
 
-    if pending_dirty:
+    if pending_dirty and not dry_run:
         book["entry_pending"] = pending
         save_positions(
             book,
@@ -740,188 +932,204 @@ def _print_livermore_for_account(
         if px:
             equity += int(pos.get("shares", 0) or 0) * px
     stock_budget = equity / LIVERMORE_TOP_N if equity > 0 else 0.0
+    watch_only = [r for r in watch_rows if not r.get("held")]
 
-    acct = _account_label(account)
-    print(
-        f"  利弗莫尔（{rules_summary()}）— 账户: {acct}"
-    )
-    print(f"  大盘: {regime_note}")
-    print(
-        f"  持仓文件: {positions_path}"
-        f"  | cash={book.get('cash', 0)}  持仓数={len(held)}  "
-        f"权益约={equity:,.0f}  单股预算约={stock_budget:,.0f}"
-    )
-    print(f"  历史流水: {history_path}  （复盘用，见 snapshot_positions.py --list）")
-    if not book.get("updated") and not held:
-        print("  提示: 空仓模板已就绪，成交后按 example 填写 positions")
-
-    print(f"  —— 建议建仓 ({len(entry_rows)} 只) ——")
-    if entry_rows:
-        for row in entry_rows:
-            detail = " / ".join(
-                f"{d}日 {_fmt_ret(row.get(f'ret_{d}d')).strip()}"
-                for d in FORECAST_HORIZONS
-            )
-            close = row.get("close")
-            close_s = f"{close:.2f}" if close is not None else "n/a"
-            tgt = suggest_target_shares(stock_budget, 1, close) if close else 0
-            tag = row.get("entry_tag", "建仓")
-            print(
-                f"    建仓  {row['vt_symbol']} ({_stock_name(row['vt_symbol'])})  "
-                f"收盘={close_s}  建议约{tgt}股  [{tag}]  →  {detail}"
-            )
-    else:
-        print("    （今日无建仓建议）")
-
-    if REGIME_ENTRY_ENABLED:
+    if rule_mode in (LIVE_RULE_MODE_SHADOW, LIVE_RULE_MODE_LEGACY):
+        acct = _account_label(account)
         print(
-            f"  —— 熊市等待回调 ({len(wait_rows)} 只) "
-            f"（回撤≥{BEAR_PULLBACK_PCT:.0%}买 / ≥{ENTRY_INVALIDATE_PCT:.0%}或破底板取消）——"
+            f"  利弗莫尔 [旧规则 legacy]（{rules_summary()}）— 账户: {acct}"
         )
-        if wait_rows:
-            for row in wait_rows:
+        print(f"  大盘: {regime_note}")
+        print(
+            f"  持仓文件: {positions_path}"
+            f"  | cash={book.get('cash', 0)}  持仓数={len(held)}  "
+            f"权益约={equity:,.0f}  单股预算约={stock_budget:,.0f}"
+        )
+        print(f"  历史流水: {history_path}  （复盘用，见 snapshot_positions.py --list）")
+        if not book.get("updated") and not held:
+            print("  提示: 空仓模板已就绪，成交后按 example 填写 positions")
+
+        print(f"  —— 建议建仓 ({len(entry_rows)} 只) ——")
+        if entry_rows:
+            for row in entry_rows:
+                detail = " / ".join(
+                    f"{d}日 {_fmt_ret(row.get(f'ret_{d}d')).strip()}"
+                    for d in FORECAST_HORIZONS
+                )
                 close = row.get("close")
-                peak = row.get("peak")
-                buy_line = row.get("buy_line")
-                dd = row.get("dd", 0.0)
+                close_s = f"{close:.2f}" if close is not None else "n/a"
+                tgt = suggest_target_shares(stock_budget, 1, close) if close else 0
+                tag = row.get("entry_tag", "建仓")
+                print(
+                    f"    建仓  {row['vt_symbol']} ({_stock_name(row['vt_symbol'])})  "
+                    f"收盘={close_s}  建议约{tgt}股  [{tag}]  →  {detail}"
+                )
+        else:
+            print("    （今日无建仓建议）")
+
+        if REGIME_ENTRY_ENABLED:
+            print(
+                f"  —— 熊市等待回调 ({len(wait_rows)} 只) "
+                f"（回撤≥{BEAR_PULLBACK_PCT:.0%}买 / ≥{ENTRY_INVALIDATE_PCT:.0%}或破底板取消）——"
+            )
+            if wait_rows:
+                for row in wait_rows:
+                    close = row.get("close")
+                    peak = row.get("peak")
+                    buy_line = row.get("buy_line")
+                    dd = row.get("dd", 0.0)
+                    close_s = f"{close:.2f}" if close is not None else "n/a"
+                    print(
+                        f"    等待  {row['vt_symbol']} ({_stock_name(row['vt_symbol'])})  "
+                        f"收盘={close_s}  高点={peak:.2f}  已回撤{dd:.1%}  "
+                        f"买点≤{buy_line:.2f}  底板={row.get('floor', 0):.2f}  "
+                        f"| {row.get('entry_tag', '')}"
+                    )
+            else:
+                print("    （无）")
+
+            print(f"  —— 取消等待 ({len(cancel_rows)} 只) ——")
+            if cancel_rows:
+                for row in cancel_rows:
+                    print(
+                        f"    取消  {row['vt_symbol']} ({_stock_name(row.get('vt_symbol', ''))})  "
+                        f"| {row.get('entry_tag', '')}"
+                    )
+            else:
+                print("    （无）")
+
+        print(f"  —— 涨停观望 / 暂不可买 ({len(limit_up_rows)} 只) ——")
+        if limit_up_rows:
+            print("     信号有效，但收盘涨停难成交，不建议追板；开板后再评估")
+            for row in limit_up_rows:
+                detail = " / ".join(
+                    f"{d}日 {_fmt_ret(row.get(f'ret_{d}d')).strip()}"
+                    for d in FORECAST_HORIZONS
+                )
+                close = row.get("close")
                 close_s = f"{close:.2f}" if close is not None else "n/a"
                 print(
-                    f"    等待  {row['vt_symbol']} ({_stock_name(row['vt_symbol'])})  "
-                    f"收盘={close_s}  高点={peak:.2f}  已回撤{dd:.1%}  "
-                    f"买点≤{buy_line:.2f}  底板={row.get('floor', 0):.2f}  "
-                    f"| {row.get('entry_tag', '')}"
+                    f"    涨停  {row['vt_symbol']} ({_stock_name(row['vt_symbol'])})  "
+                    f"收盘={close_s}  →  {detail}"
                 )
         else:
             print("    （无）")
 
-        print(f"  —— 取消等待 ({len(cancel_rows)} 只) ——")
-        if cancel_rows:
-            for row in cancel_rows:
-                print(
-                    f"    取消  {row['vt_symbol']} ({_stock_name(row.get('vt_symbol', ''))})  "
-                    f"| {row.get('entry_tag', '')}"
-                )
+        print(f"  —— 候选观望 ({len(watch_only)} 只) ——")
+        if REGIME_ENTRY_ENABLED and not is_bull:
+            print(
+                f"     熊市: 先等收盘突破再进入「等待回调」；"
+                f"买点=突破后高点×{1 - BEAR_PULLBACK_PCT:.0%}"
+            )
         else:
-            print("    （无）")
-
-    print(f"  —— 涨停观望 / 暂不可买 ({len(limit_up_rows)} 只) ——")
-    if limit_up_rows:
-        print("     信号有效，但收盘涨停难成交，不建议追板；开板后再评估")
-        for row in limit_up_rows:
+            print(
+                f"     盘中开仓: 现价≥20日高点触发；限价 [触发, 触发×{1 + INTRADAY_MAX_CHASE_PCT:.0%}]；"
+                f"无分钟线时现价=最新日线收盘"
+            )
+        for row in watch_only:
             detail = " / ".join(
                 f"{d}日 {_fmt_ret(row.get(f'ret_{d}d')).strip()}"
                 for d in FORECAST_HORIZONS
             )
             close = row.get("close")
-            close_s = f"{close:.2f}" if close is not None else "n/a"
-            print(
-                f"    涨停  {row['vt_symbol']} ({_stock_name(row['vt_symbol'])})  "
-                f"收盘={close_s}  →  {detail}"
-            )
-    else:
-        print("    （无）")
-
-    watch_only = [r for r in watch_rows if not r.get("held")]
-    print(f"  —— 候选观望 ({len(watch_only)} 只) ——")
-    if REGIME_ENTRY_ENABLED and not is_bull:
-        print(
-            f"     熊市: 先等收盘突破再进入「等待回调」；"
-            f"买点=突破后高点×{1 - BEAR_PULLBACK_PCT:.0%}"
-        )
-    else:
-        print(
-            f"     盘中开仓: 现价≥20日高点触发；限价 [触发, 触发×{1 + INTRADAY_MAX_CHASE_PCT:.0%}]；"
-            f"无分钟线时现价=最新日线收盘"
-        )
-    for row in watch_only:
-        detail = " / ".join(
-            f"{d}日 {_fmt_ret(row.get(f'ret_{d}d')).strip()}"
-            for d in FORECAST_HORIZONS
-        )
-        close = row.get("close")
-        trigger = row.get("entry_trigger")
-        print(f"    观望  {row['vt_symbol']} ({_stock_name(row['vt_symbol'])})  →  {detail}")
-        if trigger is None or close is None or close <= 0:
-            continue
-        if REGIME_ENTRY_ENABLED and not is_bull:
-            print(f"           └待突破后登记等待；触发参考≥{trigger:.2f}")
-            continue
-        max_chase = trigger * (1.0 + INTRADAY_MAX_CHASE_PCT)
-        tgt = suggest_target_shares(stock_budget, 1, trigger) if stock_budget > 0 else 0
-        gap_pct = max(0.0, (trigger - close) / trigger * 100) if trigger > 0 else 0.0
-        if close >= trigger - 1e-9:
-            dist = "现价已触达，可按突破建仓"
-        else:
-            dist = f"现价={close:.2f} 还差{gap_pct:.1f}%"
-        print(
-            f"           └盘中开仓: ≥{trigger:.2f}  限价≤{max_chase:.2f}  "
-            f"建议约{tgt}股  {dist}"
-        )
-
-    print(f"  —— 持仓管仓 ({len(held)} 只) ——")
-    high_updates: list[tuple[str, float, float]] = []
-    if held:
-        for vt, pos in held.items():
-            close, bar_high = price_cache.get(vt, (None, None))
-            if close is None:
-                print(f"    跳过  {vt} ({_stock_name(vt)})  无最新行情")
+            trigger = row.get("entry_trigger")
+            print(f"    观望  {row['vt_symbol']} ({_stock_name(row['vt_symbol'])})  →  {detail}")
+            if trigger is None or close is None or close <= 0:
                 continue
-            action, note, hint = evaluate_held_action(
-                pos, close, bar_high, vt in candidate_set
-            )
-            shares = int(pos.get("shares", 0) or 0)
-            cost = float(pos.get("cost", 0) or 0)
-            extra = ""
-            if action == "加仓":
-                tgt = suggest_target_shares(stock_budget, int(hint.get("stage", 2)), close)
-                add_lots = max(0, tgt - shares)
-                extra = f"  建议加约{add_lots}股至约{tgt}股"
-            elif action == "减半":
-                extra = f"  目标剩约{hint.get('shares', 0)}股"
-            elif action in ("止损清仓", "清仓"):
-                extra = "  目标0股"
-            new_high = float(hint.get("high") or 0)
-            old_high = float(pos.get("high", 0) or 0)
-            # 只升不降；减半且「高点重算」时允许把 high 降到减半价
-            high_raised = new_high > old_high + 1e-12
-            half_reset = (
-                action == "减半"
-                and TRAIL_RESET_HIGH_ON_HALF
-                and new_high > 0
-                and abs(new_high - old_high) > 1e-12
-            )
-            if high_raised or half_reset:
-                pos["high"] = new_high
-                stored = (book.get("positions") or {}).get(vt)
-                if isinstance(stored, dict):
-                    stored["high"] = new_high
-                high_updates.append((vt, old_high, new_high))
+            if REGIME_ENTRY_ENABLED and not is_bull:
+                print(f"           └待突破后登记等待；触发参考≥{trigger:.2f}")
+                continue
+            max_chase = trigger * (1.0 + INTRADAY_MAX_CHASE_PCT)
+            tgt = suggest_target_shares(stock_budget, 1, trigger) if stock_budget > 0 else 0
+            gap_pct = max(0.0, (trigger - close) / trigger * 100) if trigger > 0 else 0.0
+            if close >= trigger - 1e-9:
+                dist = "现价已触达，可按突破建仓"
+            else:
+                dist = f"现价={close:.2f} 还差{gap_pct:.1f}%"
             print(
-                f"    {action}  {vt} ({_stock_name(vt)})  "
-                f"{shares}股 成本={cost:.2f} 收盘={close:.2f}  | {note}{extra}"
+                f"           └盘中开仓: ≥{trigger:.2f}  限价≤{max_chase:.2f}  "
+                f"建议约{tgt}股  {dist}"
             )
-            price_line = format_price_levels(
-                compute_price_levels(pos, close, in_candidates=vt in candidate_set),
-                close,
-            )
-            if price_line:
-                print(f"           └{price_line.lstrip()}")
-            if high_raised or half_reset:
-                print(
-                    f"           └ 已更新 {vt} high 记录 {old_high:.2f} → {new_high:.2f}"
+
+        print(f"  —— 持仓管仓 ({len(held)} 只) ——")
+        high_updates: list[tuple[str, float, float]] = []
+        if held:
+            for vt, pos in held.items():
+                close, bar_high = price_cache.get(vt, (None, None))
+                if close is None:
+                    print(f"    跳过  {vt} ({_stock_name(vt)})  无最新行情")
+                    continue
+                action, note, hint = evaluate_held_action(
+                    pos, close, bar_high, vt in candidate_set
                 )
-        if high_updates:
-            names = "、".join(
-                f"{vt} {old:.2f}→{new:.2f}" for vt, old, new in high_updates
-            )
-            save_positions(
-                book,
-                note=f"predict_daily 刷新 high: {names}",
-                source="predict_daily",
-                path=positions_path,
-            )
-    else:
-        print("    （无持仓；有仓后写入 livermore_positions.json）")
+                shares = int(pos.get("shares", 0) or 0)
+                cost = float(pos.get("cost", 0) or 0)
+                extra = ""
+                if action == "加仓":
+                    tgt = suggest_target_shares(stock_budget, int(hint.get("stage", 2)), close)
+                    add_lots = max(0, tgt - shares)
+                    extra = f"  建议加约{add_lots}股至约{tgt}股"
+                elif action == "减半":
+                    extra = f"  目标剩约{hint.get('shares', 0)}股"
+                elif action in ("止损清仓", "清仓"):
+                    extra = "  目标0股"
+                new_high = float(hint.get("high") or 0)
+                old_high = float(pos.get("high", 0) or 0)
+                high_raised = new_high > old_high + 1e-12
+                half_reset = (
+                    action == "减半"
+                    and TRAIL_RESET_HIGH_ON_HALF
+                    and new_high > 0
+                    and abs(new_high - old_high) > 1e-12
+                )
+                if high_raised or half_reset:
+                    pos["high"] = new_high
+                    stored = (book.get("positions") or {}).get(vt)
+                    if isinstance(stored, dict):
+                        stored["high"] = new_high
+                    high_updates.append((vt, old_high, new_high))
+                print(
+                    f"    {action}  {vt} ({_stock_name(vt)})  "
+                    f"{shares}股 成本={cost:.2f} 收盘={close:.2f}  | {note}{extra}"
+                )
+                price_line = format_price_levels(
+                    compute_price_levels(pos, close, in_candidates=vt in candidate_set),
+                    close,
+                )
+                if price_line:
+                    print(f"           └{price_line.lstrip()}")
+                if high_raised or half_reset:
+                    print(
+                        f"           └ 已更新 {vt} high 记录 {old_high:.2f} → {new_high:.2f}"
+                    )
+            if high_updates and not dry_run:
+                names = "、".join(
+                    f"{vt} {old:.2f}→{new:.2f}" for vt, old, new in high_updates
+                )
+                save_positions(
+                    book,
+                    note=f"predict_daily 刷新 high: {names}",
+                    source="predict_daily",
+                    path=positions_path,
+                )
+        else:
+            print("    （无持仓；有仓后写入 livermore_positions.json）")
+
+    if rule_mode in (LIVE_RULE_MODE_SHADOW, LIVE_RULE_MODE_EQ20_ADD50):
+        _print_shadow_livermore_for_account(
+            account=account,
+            book=book,
+            held=held,
+            latest_date=latest_date,
+            is_bull=is_bull,
+            regime_note=regime_note,
+            entry_rows=entry_rows,
+            wait_rows=wait_rows,
+            limit_up_rows=limit_up_rows,
+            watch_only=watch_only,
+            candidate_set=candidate_set,
+            price_cache=price_cache,
+        )
 
 
 def compute_daily_signals(
@@ -1003,7 +1211,15 @@ def compute_daily_signals(
     return latest_date, result, top_candidates, candidate_set
 
 
-def predict(lab: AlphaLab, vt_symbols: list[str], opt_config: dict, *, account: str | None = None) -> None:
+def predict(
+    lab: AlphaLab,
+    vt_symbols: list[str],
+    opt_config: dict,
+    *,
+    account: str | None = None,
+    rule_mode: str = DEFAULT_LIVE_RULE_MODE,
+    dry_run: bool = False,
+) -> None:
     """预测并输出多持有期选股信号"""
     computed = compute_daily_signals(lab, vt_symbols, opt_config)
     if computed is None:
@@ -1095,6 +1311,8 @@ def predict(lab: AlphaLab, vt_symbols: list[str], opt_config: dict, *, account: 
             top_candidates=top_candidates,
             candidate_set=candidate_set,
             price_cache=price_cache,
+            rule_mode=rule_mode,
+            dry_run=dry_run,
         )
 
     print(f"\n  建议回避 Bottom{DISPLAY_BOTTOM_N}（非利弗莫尔强制卖出）:")
@@ -1115,9 +1333,12 @@ def predict(lab: AlphaLab, vt_symbols: list[str], opt_config: dict, *, account: 
         if col in result.columns:
             save_cols.append(col)
 
-    signal_save = result.select(save_cols)
-    lab.save_signal(f"lgb_pred_{latest_date.strftime('%Y%m%d')}", signal_save)
-    print("\n  信号已保存至 AlphaLab")
+    if not dry_run:
+        signal_save = result.select(save_cols)
+        lab.save_signal(f"lgb_pred_{latest_date.strftime('%Y%m%d')}", signal_save)
+        print("\n  信号已保存至 AlphaLab")
+    else:
+        print("\n  [dry-run] 未写入信号文件与持仓快照")
     print("\n  下单后更新持仓并记入历史：")
     for acc in accounts:
         acct_hint = f" --account {acc}" if acc else ""
@@ -1138,10 +1359,27 @@ def main() -> None:
         default=None,
         help="仅输出指定账户管仓（默认：全部账户统一列出）",
     )
+    parser.add_argument(
+        "--rule-mode",
+        choices=list(VALID_LIVE_RULE_MODES),
+        default=DEFAULT_LIVE_RULE_MODE,
+        help="规则模式：shadow=新旧双轨同出(默认) | legacy=仅旧规则 | eq20_add50=仅新规则",
+    )
+    parser.add_argument(
+        "--skip-download",
+        action="store_true",
+        help="跳过联网更新日线，直接使用本地数据",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅预览输出，不写入信号文件或更新持仓快照",
+    )
     args = parser.parse_args()
 
     print("=" * 60)
     print("  LightGBM 每日选股预测 (多持有期 + 利弗莫尔管仓)")
+    print(f"  规则模式: {args.rule_mode}" + ("  [dry-run]" if args.dry_run else ""))
     if args.account:
         print(f"  账户: {args.account}")
     else:
@@ -1153,10 +1391,20 @@ def main() -> None:
     lab = AlphaLab(ALPHA_LAB_PATH)
     vt_symbols = [f"{code}.{exch}" for code, exch, _ in STOCK_LIST]
 
-    print("检查并更新最新行情数据...")
-    download_daily_data(lab, STOCK_LIST)
+    if args.skip_download:
+        print("跳过联网下载，使用本地日线数据...")
+    else:
+        print("检查并更新最新行情数据...")
+        download_daily_data(lab, STOCK_LIST)
 
-    predict(lab, vt_symbols, opt_config, account=args.account)
+    predict(
+        lab,
+        vt_symbols,
+        opt_config,
+        account=args.account,
+        rule_mode=args.rule_mode,
+        dry_run=args.dry_run,
+    )
     print_retrain_warning(opt_config)
 
 

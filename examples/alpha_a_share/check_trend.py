@@ -36,6 +36,22 @@ from vnpy.trader.constant import Interval
 
 from datafeed import download_daily_data
 from livermore_positions_store import load_positions
+from livermore_rules import (
+    DEFAULT_LIVE_RULE_MODE,
+    LIVE_RULE_MODE_EQ20_ADD50,
+    LIVE_RULE_MODE_LEGACY,
+    LIVE_RULE_MODE_SHADOW,
+    MAX_HOLDINGS,
+    SHADOW_INTRADAY_STOP_SLIP_PCT,
+    SHADOW_STOP_LOSS_PCT,
+    VALID_LIVE_RULE_MODES,
+    classify_existing_position_sizing,
+    evaluate_shadow_held_action,
+    format_intraday_stop_advice,
+    plan_shadow_add,
+    plan_shadow_entry,
+    shadow_rules_summary,
+)
 from predict_daily import (
     ADD_SPACING_PCT,
     BREAKOUT_WINDOW,
@@ -326,6 +342,7 @@ def analyze(
     price_override: float | None = None,
     *,
     account: str | None = None,
+    rule_mode: str = DEFAULT_LIVE_RULE_MODE,
 ) -> dict:
     series = load_daily_series(lab, vt_symbol)
     if len(series) < BREAKOUT_WINDOW:
@@ -407,6 +424,58 @@ def analyze(
     low_20 = min(lows[-BREAKOUT_WINDOW:])
     high_20 = max(closes[-BREAKOUT_WINDOW:])
 
+    shadow_info = None
+    if not is_hk and rule_mode in (LIVE_RULE_MODE_SHADOW, LIVE_RULE_MODE_EQ20_ADD50):
+        held_map = {
+            s: p for s, p in (book.get("positions") or {}).items()
+            if int((p or {}).get("shares", 0) or 0) > 0
+        }
+        equity = estimate_stock_budget(book, price, vt_symbol) * LIVERMORE_TOP_N
+        cash = float(book.get("cash", 0) or 0)
+        slots_left = max(0, MAX_HOLDINGS - len(held_map))
+        if pos and int(pos.get("shares", 0) or 0) > 0:
+            s_action, s_note, _ = evaluate_shadow_held_action(pos, price, bar_high, in_top5)
+            sz_label, sz_note = classify_existing_position_sizing(pos, price, equity)
+            stop_advice = format_intraday_stop_advice(
+                float(pos.get("cost", 0) or 0),
+                stop_loss_pct=SHADOW_STOP_LOSS_PCT,
+                slip_pct=SHADOW_INTRADAY_STOP_SLIP_PCT,
+                last_buy_date=str(pos.get("last_buy_date") or ""),
+                today_str=bar_date,
+            )
+            add_plan = plan_shadow_add(
+                pos=pos, equity=equity, remaining_cash=cash, price=price, consume_cash=False
+            )
+            shadow_info = {
+                "is_held": True,
+                "equity": equity,
+                "cash": cash,
+                "slots_left": slots_left,
+                "action": s_action,
+                "note": s_note,
+                "sizing_label": sz_label,
+                "sizing_note": sz_note,
+                "stop_advice": stop_advice,
+                "add_plan": add_plan,
+            }
+        else:
+            ref_px = price if signals["breakout_20d"] else high_20
+            entry_plan = plan_shadow_entry(
+                equity=equity,
+                remaining_cash=cash,
+                price=ref_px,
+                slots_left=slots_left,
+                consume_cash=False,
+            )
+            shadow_info = {
+                "is_held": False,
+                "equity": equity,
+                "cash": cash,
+                "slots_left": slots_left,
+                "trigger_price": ref_px,
+                "entry_plan": entry_plan,
+            }
+
     return {
         "vt_symbol": vt_symbol,
         "name": stock_name(vt_symbol),
@@ -423,13 +492,16 @@ def analyze(
         "summary": summary,
         "position": pos,
         "is_hk": is_hk,
+        "rule_mode": rule_mode,
+        "shadow": shadow_info,
     }
 
 
-def print_report(r: dict) -> None:
+def print_report(r: dict, *, rule_mode: str | None = None) -> None:
     sig = r["signals"]
     ml = r.get("ml") or {}
     trade = r.get("trade") or {}
+    mode = rule_mode or r.get("rule_mode") or DEFAULT_LIVE_RULE_MODE
 
     print("=" * 72)
     print(f"  趋势检查  {r['vt_symbol']}  {r['name']}")
@@ -457,13 +529,56 @@ def print_report(r: dict) -> None:
     print(f"    20日跌破(新低): {'是' if sig['breakdown_20d'] else '否'}")
     print(f"    收盘在MA20上:   {'是' if sig['above_ma20'] else '否'}")
     print()
-    print(f"  ▶ 操作建议: 【{trade.get('action', '—')}】")
-    if trade.get("detail"):
-        print(f"     {trade['detail']}")
-    print("  说明:")
-    for reason in trade.get("reasons") or ["（无）"]:
-        print(f"    · {reason}")
-    print()
+    if mode in (LIVE_RULE_MODE_SHADOW, LIVE_RULE_MODE_LEGACY):
+        print(f"  ▶ [旧规则 legacy] 操作建议: 【{trade.get('action', '—')}】")
+        if trade.get("detail"):
+            print(f"     {trade['detail']}")
+        print("  说明:")
+        for reason in trade.get("reasons") or ["（无）"]:
+            print(f"    · {reason}")
+        print()
+    shadow = r.get("shadow")
+    if shadow and mode in (LIVE_RULE_MODE_SHADOW, LIVE_RULE_MODE_EQ20_ADD50):
+        print(f"  ▶ [新规则影子模式 eq20_add50+6%止损]（{shadow_rules_summary()}）")
+        print(
+            f"     账户权益≈¥{shadow['equity']:,.0f} | 可用现金=¥{shadow['cash']:,.2f} | 剩余名额={shadow['slots_left']}"
+        )
+        if shadow["is_held"]:
+            print(f"     管仓动作: 【{shadow['action']}】 {shadow['note']}")
+            print(f"     [{shadow['sizing_label']}] {shadow['sizing_note']}")
+            print(f"     止损提示: {shadow['stop_advice']}")
+            ap = shadow["add_plan"]
+            if ap["missing_first_notional"]:
+                ce = ap["conservative_estimates"]
+                print(
+                    f"     加仓状态: {ap['status']}（触发≥{ap['add_trigger_price']:.2f}）；"
+                    f"保守估算参考: 权益10%=¥{ce['equity_10pct']:,.0f} / "
+                    f"min(成本市值,标准首仓)×50%=¥{ce['cost_cap_50pct']:,.0f}"
+                )
+            elif not ap["eligible"]:
+                print(f"     加仓状态: {ap['status']}（{ap['skip_reason']}）")
+            else:
+                reason_s = f"（{ap['skip_reason']}）" if ap["skip_reason"] else ""
+                print(
+                    f"     加仓状态: {ap['status']} | 触发≥{ap['add_trigger_price']:.2f} | "
+                    f"目标¥{ap['target_notional']:,.0f} | 建议{ap['shares']}股 | "
+                    f"预计占现¥{ap['est_cash']:,.0f}{reason_s}"
+                )
+        else:
+            ep = shadow["entry_plan"]
+            if ep["shares"] > 0:
+                print(
+                    f"     建仓参考: 触发价={shadow['trigger_price']:.2f} | 目标¥{ep['target_notional']:,.0f} | "
+                    f"建议{ep['shares']}股 | 预计占现¥{ep['est_cash']:,.0f} | 6%止损={ep['stop_price']:.2f} | "
+                    f"加仓触发={ep['add_trigger_price']:.2f}(预计¥{ep['est_add_target']:,.0f})"
+                )
+            else:
+                print(
+                    f"     建仓参考: 触发价={shadow['trigger_price']:.2f} | 目标¥{ep['target_notional']:,.0f} | "
+                    f"[{ep['status']}] {ep['skip_reason']}"
+                )
+        print("     提示: 仅建议，不自动下单；6%为名义止损，不保证收益或单笔亏损≤10%")
+        print()
     print(f"  趋势评级: 【{r['rating']}】  {r['summary']}")
     print()
     print("  规则摘要:")
@@ -496,6 +611,12 @@ def main() -> None:
     parser.add_argument("--price", type=float, default=None, help="手动现价（盘中临时判断）")
     parser.add_argument("--update", action="store_true", help="检查前先更新日线数据")
     parser.add_argument("--account", default=None, help="持仓账户名（独立账本）")
+    parser.add_argument(
+        "--rule-mode",
+        choices=list(VALID_LIVE_RULE_MODES),
+        default=DEFAULT_LIVE_RULE_MODE,
+        help="规则模式：shadow=新旧双轨同出(默认) | legacy=仅旧规则 | eq20_add50=仅新规则",
+    )
     args = parser.parse_args()
 
     vt_symbol = normalize_vt_symbol(args.symbol)
@@ -506,8 +627,14 @@ def main() -> None:
         print("更新日线...")
         download_daily_data(lab, [(code, exch, name)])
 
-    report = analyze(lab, vt_symbol, price_override=args.price, account=args.account)
-    print_report(report)
+    report = analyze(
+        lab,
+        vt_symbol,
+        price_override=args.price,
+        account=args.account,
+        rule_mode=args.rule_mode,
+    )
+    print_report(report, rule_mode=args.rule_mode)
 
 
 if __name__ == "__main__":

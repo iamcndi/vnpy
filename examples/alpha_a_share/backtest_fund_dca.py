@@ -44,6 +44,8 @@ ETF_LIST: list[tuple[str, str, str]] = [
     ("512480", "SSE", "半导体"),
     ("518880", "SSE", "黄金"),
     ("513100", "SSE", "纳指"),
+    ("159603", "SZSE", "北证50"),
+    ("513180", "SSE", "恒生科技"),
 ]
 
 BASKET_ORDER: list[str] = [f"{c}.{e}" for c, e, _ in ETF_LIST]
@@ -57,12 +59,23 @@ PE_SOURCE: dict[str, tuple[str, str]] = {
     "588000.SSE": ("market", "科创版"),
     "515080.SSE": ("index", "上证红利"),
 }
-PRICE_PROXY_SYMBOLS = {"512480.SSE", "518880.SSE", "513100.SSE"}
-# 规则 D：宽基/红利/半导体用 A+B；黄金+纳指用 B+C
-HYBRID_AB = {
-    "588000.SSE", "159915.SZSE", "512100.SSE", "515080.SSE", "512480.SSE",
+PRICE_PROXY_SYMBOLS = {
+    "512480.SSE",
+    "518880.SSE",
+    "513100.SSE",
+    "159603.SZSE",  # 北证：无稳定 PE，用价格分位
+    "513180.SSE",  # 恒科：同纳指，用价格分位
 }
-HYBRID_BC = {"518880.SSE", "513100.SSE"}
+# 规则 D：宽基/红利/半导体/北证用 A+B；黄金+纳指+恒科用 B+C
+HYBRID_AB = {
+    "588000.SSE",
+    "159915.SZSE",
+    "512100.SSE",
+    "515080.SSE",
+    "512480.SSE",
+    "159603.SZSE",
+}
+HYBRID_BC = {"518880.SSE", "513100.SSE", "513180.SSE"}
 
 INITIAL_CAPITAL = 500_000.0
 WEEKLY_BUDGET = 2_000.0

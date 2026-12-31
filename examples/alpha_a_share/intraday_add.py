@@ -43,9 +43,26 @@ from livermore_rules import (
     ADD_SPACING_PCT,
     BEAR_PULLBACK_PCT,
     BUY_NOTIONAL_MIN,
+    DEFAULT_LIVE_RULE_MODE,
     ENTRY_INVALIDATE_PCT,
+    LIVE_RULE_MODE_EQ20_ADD50,
+    LIVE_RULE_MODE_LEGACY,
+    LIVE_RULE_MODE_SHADOW,
+    MAX_HOLDINGS,
     MAX_PYRAMID_STAGE,
     REGIME_ENTRY_ENABLED,
+    SHADOW_ADD_FIRST_FRAC,
+    SHADOW_ENTRY_EQUITY_FRAC,
+    SHADOW_INTRADAY_STOP_SLIP_PCT,
+    SHADOW_NOTIONAL_MAX_MULT,
+    SHADOW_STOP_LOSS_PCT,
+    VALID_LIVE_RULE_MODES,
+    classify_existing_position_sizing,
+    evaluate_shadow_held_action,
+    format_intraday_stop_advice,
+    plan_shadow_add,
+    plan_shadow_entry,
+    shadow_rules_summary,
 )
 from market_regime import is_hs300_bull
 from predict_daily import (
@@ -648,6 +665,267 @@ def print_report(rows: list[dict], ml: dict) -> None:
     print("=" * 88)
 
 
+def scan_shadow_accounts(
+    lab: AlphaLab,
+    accounts: list[str | None],
+    price_overrides: dict[str, float],
+    ml: dict,
+    *,
+    end_dt: datetime | None = None,
+) -> list[dict]:
+    """
+    影子模式（eq20_add50 + 6%名义止损）：逐账户独立扫描权益、现金、剩余名额、持仓与 Top5 建仓候选。
+    两个账户互不挪用现金；同日多笔计划按顺序扣减该账户剩余可用现金。
+    """
+    end_dt = end_dt or datetime.now()
+    today_str = end_dt.strftime("%Y-%m-%d")
+    top5_list: list[str] = list(ml.get("top5_list") or [])
+    top5_set = set(top5_list)
+    rank_map: dict[str, int] = ml.get("rank_map") or {}
+    manual = set(price_overrides)
+    bull, regime_note = is_hs300_bull(end_dt) if REGIME_ENTRY_ENABLED else (True, "未启用大盘切换")
+
+    results: list[dict] = []
+    for acc in accounts:
+        book = load_positions(account=acc)
+        held_map = {
+            vt: dict(p)
+            for vt, p in (book.get("positions") or {}).items()
+            if int((p or {}).get("shares", 0) or 0) > 0
+        }
+        px_map: dict[str, tuple[float | None, float | None]] = {}
+        for vt in set(held_map) | top5_set:
+            if vt in price_overrides:
+                _, bar_high = load_latest_bar_prices(lab, vt, end_dt)
+                px_map[vt] = (price_overrides[vt], bar_high)
+            else:
+                px_map[vt] = load_latest_bar_prices(lab, vt, end_dt)
+
+        start_cash = float(book.get("cash", 0) or 0)
+        equity = start_cash
+        for vt, pos in held_map.items():
+            px, _ = px_map.get(vt, (None, None))
+            if px is None or px <= 0:
+                px = float(pos.get("cost", 0) or 0)
+            equity += int(pos.get("shares", 0) or 0) * px
+
+        remaining_cash = start_cash
+        planned_cash_used = 0.0
+        slots_left = max(0, MAX_HOLDINGS - len(held_map))
+
+        held_items: list[dict] = []
+        for vt, pos in held_map.items():
+            px, bar_high = px_map.get(vt, (None, None))
+            if px is None or px <= 0:
+                continue
+            cost = float(pos.get("cost", 0) or 0)
+            action, note, _ = evaluate_shadow_held_action(pos, px, bar_high, vt in top5_set)
+            sz_label, sz_note = classify_existing_position_sizing(pos, px, equity)
+            stop_advice = format_intraday_stop_advice(
+                cost,
+                stop_loss_pct=SHADOW_STOP_LOSS_PCT,
+                slip_pct=SHADOW_INTRADAY_STOP_SLIP_PCT,
+                last_buy_date=str(pos.get("last_buy_date") or ""),
+                today_str=today_str,
+            )
+            add_plan = plan_shadow_add(
+                pos=pos,
+                equity=equity,
+                remaining_cash=remaining_cash,
+                price=px,
+                consume_cash=True,
+            )
+            if add_plan["triggered"] and not add_plan["skipped"] and not add_plan["missing_first_notional"]:
+                planned_cash_used += add_plan["est_cash"]
+                remaining_cash = add_plan["new_remaining_cash"]
+            held_items.append({
+                "vt_symbol": vt,
+                "name": stock_name(vt),
+                "shares": int(pos.get("shares", 0) or 0),
+                "stage": int(pos.get("stage", 1) or 1),
+                "cost": cost,
+                "price": px,
+                "price_source": "手动" if vt in manual else "日线收盘",
+                "action": action,
+                "note": note,
+                "sizing_label": sz_label,
+                "sizing_note": sz_note,
+                "stop_advice": stop_advice,
+                "add_plan": add_plan,
+            })
+
+        entry_items: list[dict] = []
+        for vt in top5_list:
+            if vt in held_map:
+                continue
+            closes_ext = load_recent_closes(lab, vt, end_dt, BREAKOUT_WINDOW + 1)
+            closes = closes_ext[-BREAKOUT_WINDOW:] if len(closes_ext) >= BREAKOUT_WINDOW else closes_ext
+            if len(closes) < 2:
+                continue
+            already = is_n_day_breakout(closes, BREAKOUT_WINDOW)
+            trigger = breakout_trigger_price(closes, BREAKOUT_WINDOW)
+            if trigger is None:
+                continue
+            px, _ = px_map.get(vt, (None, None))
+            if px is None or px <= 0:
+                continue
+            pre_close = closes_ext[-1] if (vt in manual and closes_ext) else (closes_ext[-2] if len(closes_ext) >= 2 else None)
+            at_limit = bool(pre_close is not None and is_a_share_limit_up(vt, px, pre_close))
+
+            actionable = False
+            status = classify_entry_status(price=px, trigger=trigger)
+            ref_px = px if px >= trigger - 1e-9 else trigger
+            note_extra = ""
+            if at_limit:
+                status = "涨停暂不可买"
+            elif already:
+                status = "已收盘突破"
+                actionable = True
+            elif status == "可开仓":
+                actionable = True
+
+            if REGIME_ENTRY_ENABLED and not bull and not at_limit:
+                pend = (book.get("entry_pending") or {}).get(vt) or {}
+                peak = float(pend.get("peak") or px)
+                buy_line = peak * (1.0 - BEAR_PULLBACK_PCT)
+                floor = float(pend.get("floor") or trigger)
+                if px < floor - 1e-12 or (peak > 0 and (peak - px) / peak >= ENTRY_INVALIDATE_PCT):
+                    status = "熊市取消等待"
+                    actionable = False
+                    note_extra = "回撤过大或破底板"
+                elif pend and px <= buy_line + 1e-9:
+                    status = "熊市回调可买"
+                    actionable = True
+                    ref_px = px
+                    note_extra = f"高点{peak:.2f} 买点≤{buy_line:.2f}"
+                elif already or pend:
+                    status = "熊市等待回调"
+                    actionable = False
+                    ref_px = buy_line
+                    note_extra = f"买点≤{buy_line:.2f}"
+                elif status in ("可开仓", "已收盘突破"):
+                    status = "熊市等待突破后回调"
+                    actionable = False
+
+            plan = plan_shadow_entry(
+                equity=equity,
+                remaining_cash=remaining_cash,
+                price=ref_px,
+                slots_left=slots_left if actionable else max(slots_left, 1),
+                consume_cash=actionable,
+            )
+            if actionable and not plan["skipped"]:
+                planned_cash_used += plan["est_cash"]
+                remaining_cash = plan["new_remaining_cash"]
+                slots_left = max(0, slots_left - 1)
+
+            entry_items.append({
+                "vt_symbol": vt,
+                "name": stock_name(vt),
+                "rank": rank_map.get(vt),
+                "price": px,
+                "price_source": "手动" if vt in manual else "日线收盘",
+                "trigger": trigger,
+                "ref_px": ref_px,
+                "status": status,
+                "actionable": actionable,
+                "note_extra": note_extra,
+                "plan": plan,
+            })
+
+        results.append({
+            "account": acc,
+            "account_label": _account_label(acc),
+            "regime_note": regime_note,
+            "equity": equity,
+            "start_cash": start_cash,
+            "planned_cash_used": planned_cash_used,
+            "remaining_cash": remaining_cash,
+            "held_count": len(held_map),
+            "slots_left": slots_left,
+            "held_items": held_items,
+            "entry_items": entry_items,
+        })
+    return results
+
+
+def print_shadow_report(shadow_accounts: list[dict], ml: dict) -> None:
+    print("\n" + "=" * 96)
+    print("  [新规则影子模式 eq20_add50 + 6%名义止损] 盘中开仓 / 加仓 / 止损扫描")
+    print("=" * 96)
+    print(f"  规则: {shadow_rules_summary()}")
+    print(
+        f"  ML 信号: {ml.get('signal_file', '—')}  "
+        f"Top{LIVERMORE_TOP_N}: {', '.join(ml.get('top5_list') or [])}"
+    )
+    print("  风险提示: 仅建议，不自动下单；不接触券商账号密码；6%为名义止损，不保证收益或单笔亏损≤10%")
+    for acc_info in shadow_accounts:
+        eq = acc_info["equity"]
+        first_t = eq * SHADOW_ENTRY_EQUITY_FRAC
+        cap_t = first_t * SHADOW_NOTIONAL_MAX_MULT
+        add_r = first_t * SHADOW_ADD_FIRST_FRAC
+        print(f"\n  ╔═ 账户: {acc_info['account_label']}  | 大盘: {acc_info['regime_note']}")
+        print(
+            f"  ║ 权益≈¥{eq:,.0f} | 期初现金=¥{acc_info['start_cash']:,.2f} | "
+            f"持仓={acc_info['held_count']}/{MAX_HOLDINGS} | 首仓目标≈¥{first_t:,.0f}(上限¥{cap_t:,.0f}) | "
+            f"标准加仓参考≈¥{add_r:,.0f}"
+        )
+        print(f"  ║ —— 持仓评估 / 盘中止损 / 加仓 ({len(acc_info['held_items'])} 只) ——")
+        if acc_info["held_items"]:
+            for it in acc_info["held_items"]:
+                print(
+                    f"  ║   {it['action']}  {it['vt_symbol']} ({it['name']})  {it['shares']}股 "
+                    f"stage={it['stage']} 成本={it['cost']:.2f} 现价={it['price']:.2f}({it['price_source']}) | {it['note']}"
+                )
+                print(f"  ║       └ [{it['sizing_label']}] {it['sizing_note']}")
+                print(f"  ║       └ 止损提示: {it['stop_advice']}")
+                ap = it["add_plan"]
+                if ap["missing_first_notional"]:
+                    ce = ap["conservative_estimates"]
+                    print(
+                        f"  ║       └ 加仓状态: {ap['status']}（触发≥{ap['add_trigger_price']:.2f}）；"
+                        f"保守估算参考: 权益10%=¥{ce['equity_10pct']:,.0f} / "
+                        f"min(成本市值,标准首仓)×50%=¥{ce['cost_cap_50pct']:,.0f}"
+                    )
+                elif not ap["eligible"]:
+                    print(f"  ║       └ 加仓状态: {ap['status']}（{ap['skip_reason']}）")
+                else:
+                    rs = f"（{ap['skip_reason']}）" if ap["skip_reason"] else ""
+                    print(
+                        f"  ║       └ 加仓状态: {ap['status']} | 触发≥{ap['add_trigger_price']:.2f} "
+                        f"| 目标¥{ap['target_notional']:,.0f} | 建议{ap['shares']}股 "
+                        f"| 预计占现¥{ap['est_cash']:,.0f}{rs}"
+                    )
+        else:
+            print("  ║   （无持仓）")
+
+        print(f"  ║ —— Top{LIVERMORE_TOP_N} 新建仓候选 ({len(acc_info['entry_items'])} 只，独立扣现金) ——")
+        if acc_info["entry_items"]:
+            for it in acc_info["entry_items"]:
+                p = it["plan"]
+                extra = f" | {it['note_extra']}" if it["note_extra"] else ""
+                if p["shares"] > 0:
+                    qty_txt = (
+                        f"目标¥{p['target_notional']:,.0f} | 建议{p['shares']}股(≈¥{p['est_notional']:,.0f}) | "
+                        f"占现¥{p['est_cash']:,.0f} | 6%止损={p['stop_price']:.2f} | "
+                        f"加仓触发={p['add_trigger_price']:.2f}(预计¥{p['est_add_target']:,.0f})"
+                    )
+                else:
+                    qty_txt = f"目标¥{p['target_notional']:,.0f} | [{p['status']}] {p['skip_reason']}"
+                print(
+                    f"  ║   #{it['rank']} {it['vt_symbol']} ({it['name']}) [{it['status']}] "
+                    f"现价={it['price']:.2f} 触发={it['trigger']:.2f}{extra}"
+                )
+                print(f"  ║       └ {qty_txt}")
+        else:
+            print("  ║   （无空仓 Top5 候选）")
+        print(
+            f"  ╚═ 现金台账: 期初¥{acc_info['start_cash']:,.2f} - 计划占用¥{acc_info['planned_cash_used']:,.2f} "
+            f"= 预计剩余¥{acc_info['remaining_cash']:,.2f}"
+        )
+    print("=" * 96)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="盘中开仓/加仓扫描（全账户 / 单账户）")
     parser.add_argument("--account", default=None, help="仅扫描指定账户（默认全部）")
@@ -659,6 +937,12 @@ def main() -> None:
         help="盘中价，如 600487:61.20（可多次指定）",
     )
     parser.add_argument("--update", action="store_true", help="扫描前更新日线")
+    parser.add_argument(
+        "--rule-mode",
+        choices=list(VALID_LIVE_RULE_MODES),
+        default=DEFAULT_LIVE_RULE_MODE,
+        help="规则模式：shadow=新旧双轨同出(默认) | legacy=仅旧规则 | eq20_add50=仅新规则",
+    )
     args = parser.parse_args()
 
     price_overrides: dict[str, float] = {}
@@ -683,7 +967,7 @@ def main() -> None:
         raise SystemExit(1)
 
     acct_label = _account_label(args.account) if args.account else f"全部({len(accounts)}个)"
-    print(f"\n  扫描账户: {acct_label}")
+    print(f"\n  扫描账户: {acct_label}  | 规则模式: {args.rule_mode}")
     if price_overrides:
         print(f"  手动现价: {', '.join(f'{k}={v:.2f}' for k, v in price_overrides.items())}")
     else:
@@ -691,15 +975,18 @@ def main() -> None:
     print()
 
     try:
-        entry_rows = scan_entry_accounts(lab, accounts, price_overrides, ml)
-        add_rows = scan_accounts(lab, accounts, price_overrides)
+        if args.rule_mode in (LIVE_RULE_MODE_SHADOW, LIVE_RULE_MODE_LEGACY):
+            entry_rows = scan_entry_accounts(lab, accounts, price_overrides, ml)
+            add_rows = scan_accounts(lab, accounts, price_overrides)
+            print_entry_report(entry_rows, ml)
+            print()
+            print_report(add_rows, ml)
+        if args.rule_mode in (LIVE_RULE_MODE_SHADOW, LIVE_RULE_MODE_EQ20_ADD50):
+            shadow_accounts = scan_shadow_accounts(lab, accounts, price_overrides, ml)
+            print_shadow_report(shadow_accounts, ml)
     except RuntimeError as e:
         print(f"✗ {e}")
         raise SystemExit(1) from e
-
-    print_entry_report(entry_rows, ml)
-    print()
-    print_report(add_rows, ml)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections import defaultdict
 from datetime import date, datetime
 from pathlib import Path
 
@@ -57,6 +58,7 @@ POS_HEADERS = [
 ]
 
 TRADE_HEADERS = ["时间", "代码", "名称", "方向", "动作", "数量", "价格", "成交额", "盈亏比", "理由"]
+REASON_HEADERS = ["理由", "笔数", "卖出笔数", "实现盈亏", "胜率", "均盈亏%"]
 
 ALPHA_LAB_PATH = os.path.join(PROJECT_DIR, "alpha_data")
 
@@ -137,6 +139,7 @@ def _load_run(run_id: str):
             empty_dates,
             empty_sym,
             _empty_equity(),
+            [],
             _empty_trend_fig(),
             "",
             [],
@@ -151,6 +154,7 @@ def _load_run(run_id: str):
             empty_dates,
             empty_sym,
             _empty_equity(),
+            [],
             _empty_trend_fig(),
             "",
             [],
@@ -171,10 +175,12 @@ def _load_run(run_id: str):
             f"佣金={meta.get('commission_rate')} 印花税={meta.get('stamp_tax')} "
             f"（不免5）\n"
         )
+    rules_txt = f"规则: {meta.get('rules')}\n" if meta.get("rules") else ""
     summary = (
         f"run={meta.get('run_id')}\n"
         f"策略={meta.get('strategy')}  信号={meta.get('signal_source')}  "
         f"X={meta.get('add_spacing_pct')}\n"
+        f"{rules_txt}"
         f"区间={meta.get('start')} ~ {meta.get('end')}  资金={meta.get('capital')}\n"
         f"年化={stats.get('annual_return', float('nan')):.2f}%  "
         f"夏普={stats.get('sharpe_ratio', float('nan')):.2f}  "
@@ -189,12 +195,14 @@ def _load_run(run_id: str):
     symbols = _day_symbols(trades, positions, date_value)
     sym_value = symbols[0] if symbols else None
     eq_fig, candle, day_txt, day_trades, day_pos = _panels_for_day(data, date_value, sym_value)
+    reason_rows = _reason_attribution(trades)
 
     return (
         summary,
         gr.update(choices=dates, value=date_value),
         gr.update(choices=symbols, value=sym_value),
         eq_fig,
+        reason_rows,
         candle,
         day_txt,
         day_trades,
@@ -351,6 +359,53 @@ def _trade_action_label(side: str, shares_before: float, volume: float) -> str:
     if side == "卖出":
         return "清仓" if sh0 - vol <= 1e-9 else "减仓"
     return side or "—"
+
+
+def _reason_attribution(trades: pl.DataFrame) -> list[list]:
+    """全区间：按成交理由汇总笔数；卖出实现盈亏按卖前成本归因。"""
+    if trades.is_empty():
+        return []
+    buckets: dict[str, dict] = defaultdict(
+        lambda: {"n": 0, "sells": 0, "pnl": 0.0, "wins": 0, "pcts": []}
+    )
+    books: dict[str, dict] = {}
+    ordered = trades.sort(["datetime", "tradeid"])
+    for r in ordered.iter_rows(named=True):
+        reason = (r.get("reason") or "").strip() or "—"
+        buckets[reason]["n"] += 1
+        side = r.get("side") or ""
+        vol = float(r.get("volume") or 0)
+        px = float(r.get("price") or 0)
+        sell_cost = _apply_trade_to_books(books, r)
+        if side == "卖出" and sell_cost is not None and sell_cost > 1e-9 and vol > 0:
+            pnl = (px - sell_cost) * vol
+            pct = px / sell_cost - 1.0
+            buckets[reason]["sells"] += 1
+            buckets[reason]["pnl"] += pnl
+            buckets[reason]["pcts"].append(pct)
+            if pnl > 0:
+                buckets[reason]["wins"] += 1
+
+    rows: list[list] = []
+    for reason, b in sorted(buckets.items(), key=lambda x: abs(x[1]["pnl"]), reverse=True):
+        sells = b["sells"]
+        win_s = f"{b['wins'] / sells * 100:.0f}%" if sells else "—"
+        avg_pct = (
+            f"{sum(b['pcts']) / len(b['pcts']) * 100:+.2f}%"
+            if b["pcts"]
+            else "—"
+        )
+        rows.append(
+            [
+                reason,
+                str(b["n"]),
+                str(sells),
+                f"{b['pnl']:+,.2f}" if sells else "—",
+                win_s,
+                avg_pct,
+            ]
+        )
+    return rows
 
 
 def _enrich_trade_rows(trades: pl.DataFrame, asof: str) -> list[list]:
@@ -587,6 +642,12 @@ def build_app() -> gr.Blocks:
 
         gr.Markdown("### 整体趋势")
         equity_plot = gr.Plot(label="权益曲线")
+        reason_table = gr.Dataframe(
+            headers=REASON_HEADERS,
+            label="规则归因（全区间：卖出实现盈亏按理由汇总；买入行无盈亏）",
+            interactive=False,
+            type="pandas",
+        )
 
         gr.Markdown("### 当日明细")
         day_box = gr.Textbox(label="当日盈亏 / 权益", interactive=False, lines=5)
@@ -622,6 +683,7 @@ def build_app() -> gr.Blocks:
                 date_dd,
                 symbol_dd,
                 equity_plot,
+                reason_table,
                 candle_plot,
                 day_box,
                 trade_table,
